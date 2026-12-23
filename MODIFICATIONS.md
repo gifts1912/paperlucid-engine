@@ -1,0 +1,13 @@
+# Modifications
+
+This program is a modified version of [BabelDOC](https://github.com/funstory-ai/BabelDOC), Copyright (C) funstory-ai and contributors. The modifications are Copyright (C) 2026 Zhiyuan Vision. The whole work, including the modifications, is released under the GNU Affero General Public License, version 3 (see [LICENSE](LICENSE)). It comes with no warranty.
+
+本程序是 BabelDOC 的修改版。整个程序（包括修改部分）按 GNU Affero 通用公共许可证第 3 版发布，不提供任何担保。
+
+Base version / 基于版本: BabelDOC v0.8.2, commit `9db85ba`.
+
+Every change to the program is listed here with its date. 对程序的每处修改都按日期列在这里。
+
+| Date / 日期 | Change / 修改 |
+| --- | --- |
+| 2026-12-23 | Added this file and `.github/README.md`. No change to the program itself. 新增本文件和 `.github/README.md`，程序本身没有改动。 |
