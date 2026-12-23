@@ -11,3 +11,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | Date / 日期 | Change / 修改 |
 | --- | --- |
 | 2026-12-23 | Added this file and `.github/README.md`. No change to the program itself. 新增本文件和 `.github/README.md`，程序本身没有改动。 |
+| 2026-12-23 | Removed `.github/dependabot.yml`; dependencies are updated by hand after testing. No change to the program itself. 去掉依赖自动更新配置，改为测试后手动升级；程序本身没有改动。 |
