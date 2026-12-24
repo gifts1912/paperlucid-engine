@@ -27,6 +27,7 @@ from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import reproduce_cmap
 from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
 from babeldoc.format.pdf.result_merger import ResultMerger
+from babeldoc.format.pdf.sideways_pages import turn_upright
 from babeldoc.format.pdf.split_manager import SplitManager
 from babeldoc.format.pdf.translation_config import TranslateResult
 from babeldoc.format.pdf.translation_config import TranslationConfig
@@ -1148,6 +1149,7 @@ def _do_translate_single(
         logger.exception("auto fix failed, please check the pdf file")
 
     mediabox_data = fix_media_box(doc_pdf2zh)
+    turned_pages = turn_upright(doc_pdf2zh, translation_config.should_translate_page)
 
     # for page in doc_pdf2zh:
     #     page.insert_font(resfont, None)
@@ -1245,7 +1247,9 @@ def _do_translate_single(
                     translation_config.term_pool_max_workers,
                 )
                 services["writer"] = (
-                    WriterFileService(translation_config, mediabox_data, temp_pdf_path),
+                    WriterFileService(
+                        translation_config, mediabox_data, temp_pdf_path, turned_pages
+                    ),
                     1,
                 )
                 services["probe_terms"] = (

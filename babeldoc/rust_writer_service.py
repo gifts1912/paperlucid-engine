@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pymupdf
 
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
+from babeldoc.format.pdf.sideways_pages import turn_back
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,8 @@ logger = logging.getLogger(__name__)
 class WriterFileService:
     cleanup_methods = frozenset({"close"})
 
-    def __init__(self, config, mediabox_data, original_path):
+    def __init__(self, config, mediabox_data, original_path, turned_pages=None):
+        self.turned_pages = turned_pages or {}
         self.config = config
         self.mediabox_data = mediabox_data
         self.creator = PdfAssembler.__new__(PdfAssembler)
@@ -34,9 +36,11 @@ class WriterFileService:
 
     def open_translated(self, path):
         self.translated = self._own(pymupdf.open(path))
+        turn_back(self.translated, self.turned_pages)
 
     def open_original(self, path):
         self.original = self._own(pymupdf.open(path))
+        turn_back(self.original, self.turned_pages)
 
     def subset_mono(self):
         self.translated = self._own(
