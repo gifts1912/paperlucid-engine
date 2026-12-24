@@ -7,7 +7,8 @@ stops. This works on Windows too, and everything except the model runs on this c
 
 Request:  {"input": path, "output_dir": path, "work_dir": path, "base_url": url,
            "api_key": key, "model": name, "lang_in": "en", "lang_out": "zh-CN",
-           "pages": "1-3" or null, "workers": 30, "ignore_cache": false}
+           "pages": "1-3" or null, "workers": 30, "ignore_cache": false,
+           "translate_figure_text": false}
 Answers:  {"type": "ready"}
           {"type": "progress", "stage": name, "current": n, "total": n, "overall": 0-100}
           {"type": "finish", "mono": path, "dual": path, "seconds": n, "tokens": n,
@@ -109,6 +110,7 @@ def _translate(request: dict, send) -> None:
         pool_max_workers=workers,
         doc_layout_model=layout,
         watermark_output_mode=WatermarkOutputMode.NoWatermark,
+        translate_figure_text=bool(request.get("translate_figure_text")),
         report_interval=0.3,
     )
     getattr(layout, "init_font_mapper", lambda _config: None)(config)

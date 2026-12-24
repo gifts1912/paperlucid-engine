@@ -316,6 +316,7 @@ class TranslationConfig:
         non_formula_line_iou_threshold: float = 0.9,
         figure_table_protection_threshold: float = 0.9,
         skip_formula_offset_calculation: bool = False,
+        translate_figure_text: bool = False,
         term_extraction_translator: BaseTranslator | None = None,
         metadata_extra_data: str | None = None,
         term_pool_max_workers: int | None = None,
@@ -506,6 +507,8 @@ class TranslationConfig:
         self.non_formula_line_iou_threshold = non_formula_line_iou_threshold
         self.figure_table_protection_threshold = figure_table_protection_threshold
         self.skip_formula_offset_calculation = skip_formula_offset_calculation
+        # The words inside figures stay as printed unless this is set.
+        self.translate_figure_text = translate_figure_text
 
         self.metadata_extra_data = metadata_extra_data
 

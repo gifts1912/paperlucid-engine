@@ -7,6 +7,7 @@ use babeldoc_ir::{
 };
 
 use super::ordinary::{PageTracking, ParagraphTracking};
+use super::regions::Region;
 use super::paragraph_helpers::{
     is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
 };
@@ -24,6 +25,33 @@ const SEPARATE_PARAGRAPHS_RULE: &str = "2. Input paragraphs may be **sliced piec
 /// Used when a column or page break cut a paragraph, so the pieces are read one after the other.
 const CONTINUED_PARAGRAPHS_RULE: &str = "2. The input paragraphs are **consecutive pieces of ONE original paragraph**. A column or page break cut it in the middle of a sentence, so each piece goes on in the next one.\n   → First work out the translation of the whole sentence that runs across the cut, in the natural word order of $lang_out. Then cut this translation in two, so that the outputs read one after the other are one fluent text.\n   → Next to the cut, words may move from one piece to the other when the word order needs it. Everything else stays in its own piece.\n   → Do NOT repeat, drop or add words at the cut, and do NOT end a piece with a full stop when its sentence goes on.\n   → If two pieces clearly do not belong together, translate each of them on its own.\n";
 
+/// Used for a table, whose lines are requested together so that they agree with each other.
+const TABLE_RULE: &str = "2. The input paragraphs are the **text lines of ONE table**. \"x\" and \"y\" give the place of each line in points, from the top left corner of the table, so you can see its rows and columns. Numbers are left out.\n   → Be consistent. A term has the same translation everywhere in the table. Labels of the same kind, such as the heads of the columns or the values in one column, are either ALL translated or ALL kept.\n   → Translate ordinary words, also when they are short. Keep the names of methods, models, data sets, products and people, and keep code, symbols, units and abbreviations.\n   → Lines close below each other at the same x can be ONE cell. Translate the whole cell and divide it over its lines in the same order.\n   → Be brief, a cell has no more room than its original text.\n";
+
+const AUTO_GLOSSARY: &str = "auto_extracted_glossary";
+
+/// The automatic glossary was made from single paragraphs, and often keeps one label of a table
+/// while it translates the next one. Names and abbreviations are kept without it.
+fn keeps_a_word(source: &str, target: &str) -> bool {
+    source.eq_ignore_ascii_case(target)
+        && source
+            .split_whitespace()
+            .all(|word| word.chars().skip(1).filter(|c| c.is_lowercase()).count() >= 2)
+}
+
+/// "None" or "Mean" is worth a translation in a table, but not as a stray word on the page.
+const SHORTEST_CELL: usize = 2;
+
+pub fn shortest_text(kind: TextKind, min_text_length: usize) -> usize {
+    match kind {
+        TextKind::Table => min_text_length.min(SHORTEST_CELL),
+        TextKind::Separate | TextKind::Continued => min_text_length,
+    }
+}
+
+/// A longer table is requested in parts.
+const MAX_TABLE_LINES: usize = 80;
+
 pub fn render_batch_prompt(
     role_block: &str,
     lang_out: &str,
@@ -32,7 +60,7 @@ pub fn render_batch_prompt(
     title: Option<(&str, &str)>,
     local_title: Option<(&str, &str)>,
     glossaries: &[super::glossary::Glossary],
-    continued: bool,
+    kind_of_text: TextKind,
 ) -> String {
     let mut contextual_lines = Vec::new();
     if let Some((_, text)) = title {
@@ -57,6 +85,9 @@ pub fn render_batch_prompt(
     let mut by_name = Vec::<(String, Vec<(String, String)>)>::new();
     for glossary in glossaries {
         let mut entries = glossary.active_entries_for_text(batch_text_for_glossary);
+        if kind_of_text == TextKind::Table && glossary.name == AUTO_GLOSSARY {
+            entries.retain(|(source, target)| !keeps_a_word(source, target));
+        }
         entries.sort();
         if !entries.is_empty() {
             by_name.push((glossary.name.clone(), entries));
@@ -91,11 +122,12 @@ pub fn render_batch_prompt(
     values.insert("contextual_hints_block", contextual_hints_block.as_str());
     values.insert("glossary_tables_block", glossary_tables_block.as_str());
     values.insert("json_input_str", json_input);
-    let template = if continued {
-        PROMPT_TEMPLATE.replacen(SEPARATE_PARAGRAPHS_RULE, CONTINUED_PARAGRAPHS_RULE, 1)
-    } else {
-        PROMPT_TEMPLATE.to_owned()
+    let rule = match kind_of_text {
+        TextKind::Separate => SEPARATE_PARAGRAPHS_RULE,
+        TextKind::Continued => CONTINUED_PARAGRAPHS_RULE,
+        TextKind::Table => TABLE_RULE,
     };
+    let template = PROMPT_TEMPLATE.replacen(SEPARATE_PARAGRAPHS_RULE, rule, 1);
     super::python_semantics::template_substitute(&template, &values)
         .unwrap_or_else(|_| String::new())
 }
@@ -111,6 +143,7 @@ pub struct ParagraphFacts {
     pub invisible_metadata: bool,
     pub box_y2: Option<f64>,
     pub title: bool,
+    pub region: Option<Region>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -132,8 +165,16 @@ pub struct BatchPlan {
     pub id: usize,
     pub paragraphs: Vec<ParagraphId>,
     pub token_count: usize,
+    pub kind_of_text: TextKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextKind {
+    Separate,
     /// The paragraphs are pieces of one paragraph that a column or page break cut.
-    pub continued: bool,
+    Continued,
+    /// The paragraphs are the lines of one table.
+    Table,
 }
 
 pub fn is_body(label: Option<&str>) -> bool {
@@ -172,6 +213,7 @@ pub fn paragraph_facts_from_ir(
             == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip,
         box_y2: paragraph.bounding_box().map(|b| b.y2),
         title,
+        region: None,
     }
 }
 
@@ -236,7 +278,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 .map(|id| count_tokens(text(id).unwrap_or_default()))
                 .sum(),
             paragraphs,
-            continued: true,
+            kind_of_text: TextKind::Continued,
         });
         next_id += 1;
     }
@@ -275,7 +317,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 id: next_id,
                 paragraphs: vec![left, right],
                 token_count,
-                continued: false,
+                kind_of_text: TextKind::Separate,
             });
             next_id += 1;
         }
@@ -316,17 +358,61 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 id: next_id,
                 paragraphs: vec![first, second],
                 token_count,
-                continued: false,
+                kind_of_text: TextKind::Separate,
             });
             next_id += 1;
         }
     }
+    let is_cell = |paragraph: &ParagraphFacts| {
+        !paragraph.invisible_metadata
+            && paragraph.debug_id.is_some()
+            && !paragraph.cid
+            && !paragraph.pure_numeric
+            && !paragraph.placeholder_only
+            && paragraph
+                .unicode
+                .as_ref()
+                .is_some_and(|text| {
+                    text.chars().count() >= shortest_text(TextKind::Table, min_text_length)
+                })
+    };
     for (page, values) in pages.iter().enumerate() {
+        let mut tables = std::collections::BTreeMap::<usize, Vec<(i64, i64, usize)>>::new();
+        for (index, paragraph) in values.iter().enumerate() {
+            if let Some(Region::Table { number, x, y }) = paragraph.region
+                && is_cell(paragraph)
+            {
+                tables.entry(number).or_default().push((y, x, index));
+            }
+        }
+        for mut lines in tables.into_values() {
+            lines.sort_unstable();
+            for part in lines.chunks(MAX_TABLE_LINES) {
+                let paragraphs = part
+                    .iter()
+                    .map(|&(_, _, index)| ParagraphId { page, index })
+                    .collect::<Vec<_>>();
+                translated.extend(&paragraphs);
+                batches.push(BatchPlan {
+                    kind: GroupKind::Page,
+                    id: next_id,
+                    token_count: part
+                        .iter()
+                        .filter_map(|&(_, _, index)| values[index].unicode.as_deref())
+                        .map(count_tokens)
+                        .sum(),
+                    paragraphs,
+                    kind_of_text: TextKind::Table,
+                });
+                next_id += 1;
+            }
+        }
         let mut group = Vec::new();
         let mut tokens = 0usize;
         for (index, paragraph) in values.iter().enumerate() {
             let id = ParagraphId { page, index };
-            if translated.contains(&id) {
+            // The text in a figure stays as printed.
+            if translated.contains(&id) || paragraph.region == Some(Region::Figure) {
                 continue;
             }
             if paragraph.invisible_metadata
@@ -356,7 +442,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                     id: next_id,
                     paragraphs: std::mem::take(&mut group),
                     token_count: tokens,
-                    continued: false,
+                    kind_of_text: TextKind::Separate,
                 });
                 next_id += 1;
                 tokens = 0;
@@ -368,7 +454,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 id: next_id,
                 paragraphs: group,
                 token_count: tokens,
-                continued: false,
+                kind_of_text: TextKind::Separate,
             });
             next_id += 1;
         }
@@ -378,6 +464,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
 
 pub fn batch_json(
     values: &[(String, Option<String>, Option<String>)],
+    places: &[Option<(i64, i64)>],
     formula_hints: bool,
 ) -> String {
     let items = values
@@ -392,6 +479,10 @@ pub fn batch_json(
                     label.clone().map_or(V::Null, V::String),
                 ),
             ];
+            if let Some(Some((x, y))) = places.get(id) {
+                fields.push(("x".into(), V::Integer(x.to_string())));
+                fields.push(("y".into(), V::Integer(y.to_string())));
+            }
             if formula_hints && let Some(hint) = hint {
                 fields.push(("formula_placeholders_hint".into(), V::String(hint.clone())));
             }
@@ -625,8 +716,13 @@ fn output_text(value: &V) -> Option<String> {
 pub fn interpret_response(
     response: &str,
     inputs: &[String],
-    disable_same_text_fallback: bool,
+    kind_of_text: TextKind,
 ) -> InterpretResult {
+    // A table keeps its names and numbers, and its lines should not be requested one by one.
+    let is_table = kind_of_text == TextKind::Table;
+    let disable_same_text_fallback = is_table;
+    // One English word is often three or four tokens in Chinese.
+    let spare_tokens = if is_table { 4 } else { 0 };
     let parsed = match super::python_semantics::json_loads(clean_json_output(response).trim()) {
         Ok(value) => value,
         Err(error) => {
@@ -794,7 +890,7 @@ pub fn interpret_response(
         let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
         let too_long_or_short = in_tokens == 0
             || !(0.3 < out_tokens as f64 / in_tokens as f64
-                && (out_tokens as f64 / in_tokens as f64) < 3.0);
+                && out_tokens <= 3 * in_tokens + spare_tokens);
         let edit_distance = if !disable_same_text_fallback
             && !same_as_input
             && !too_long_or_short
@@ -901,3 +997,68 @@ fn collapse_punctuation(value: &str) -> String {
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(text: &str, region: Option<Region>) -> ParagraphFacts {
+        ParagraphFacts {
+            debug_id: Some(text.to_owned()),
+            unicode: Some(text.to_owned()),
+            layout_label: Some("fallback_line".into()),
+            region,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn requests_a_table_as_a_whole_and_leaves_figures() {
+        let at = |x, y| Some(Region::Table { number: 2, x, y });
+        let page = [
+            cell("Mild", at(5, 40)),
+            cell("Severity", at(5, 20)),
+            cell("Time in seconds", Some(Region::Figure)),
+            cell("Total", at(90, 20)),
+            cell("Note", None),
+            cell("A longer note", None),
+        ];
+        let plans = plan_batches(&[page.to_vec()], 5);
+        let found = plans
+            .iter()
+            .map(|plan| (plan.kind_of_text, plan.paragraphs.iter().map(|id| id.index).collect()))
+            .collect::<Vec<(TextKind, Vec<usize>)>>();
+        assert_eq!(found, [(TextKind::Table, vec![1, 3, 0]), (TextKind::Separate, vec![5])]);
+    }
+
+    #[test]
+    fn a_table_may_keep_text_and_have_longer_words() {
+        let names = "contriever nomic gte gte1.5 bge bge-m3 qwen3 and more";
+        let inputs = ["hcp".to_owned(), names.to_owned()];
+        let answer = format!(
+            r#"[{{"id": 0, "output": "密排六方"}}, {{"id": 1, "output": "{names}"}}]"#
+        );
+        let retried = |kind| interpret_response(&answer, &inputs, kind).fallback_indices;
+        assert!(retried(TextKind::Table).is_empty());
+        assert_eq!(retried(TextKind::Separate), [0, 1]);
+    }
+
+    #[test]
+    fn every_kind_of_text_has_its_rule() {
+        for (kind, words) in [
+            (TextKind::Separate, "an independent, fixed unit"),
+            (TextKind::Continued, "consecutive pieces of ONE"),
+            (TextKind::Table, "text lines of ONE table"),
+        ] {
+            let prompt = render_batch_prompt("", "Chinese", "[]", "", None, None, &[], kind);
+            assert!(prompt.contains(words), "{words}");
+        }
+    }
+
+    #[test]
+    fn knows_glossary_entries_that_keep_a_word() {
+        assert!(keeps_a_word("After", "After"));
+        assert!(!keeps_a_word("Overlaps", "重叠"));
+        assert!(!keeps_a_word("TMRL", "TMRL"));
+        assert!(!keeps_a_word("nDCG@10", "nDCG@10"));
+    }
+}

@@ -14,7 +14,7 @@ use babeldoc_pipeline_stages::{
     ProgressReporter,
     runtime::shared_context::SharedContextRoot,
     translation::{
-        llm_only as stage,
+        llm_only as stage, regions,
         ordinary::{
             self as ordinary_stage, PlaceholderRegex, build_passthrough_outcome,
             build_skipped_translation_outcome, build_translated_outcome,
@@ -281,6 +281,7 @@ fn pages_and_jobs(
     allow_rich: bool,
     min_text_length: usize,
     mapper: &FontMapperHandle,
+    translate_figures: bool,
 ) -> PyResult<(
     Vec<Vec<stage::ParagraphFacts>>,
     Vec<ordinary::Job>,
@@ -305,6 +306,13 @@ fn pages_and_jobs(
         .map(|length| vec![None; *length])
         .collect::<Vec<Vec<Option<stage::ParagraphFacts>>>>();
     for job in &jobs {
+        let page = &document.pages()[job.page];
+        let region = regions::region_of(
+            page.layouts(),
+            job.layout_label.as_deref(),
+            *page.paragraphs()[job.paragraph].bounding_box(),
+            &job.text,
+        );
         pages[job.page][job.paragraph] = Some(stage::ParagraphFacts {
             debug_id: job.debug_id.clone(),
             unicode: job.unicode_present.then(|| job.text.clone()),
@@ -315,6 +323,7 @@ fn pages_and_jobs(
             invisible_metadata: job.invisible_metadata,
             box_y2: job.box_y2,
             title: job.title_paragraph,
+            region: region.filter(|r| !(translate_figures && *r == regions::Region::Figure)),
         });
     }
     let facts = pages
@@ -394,6 +403,7 @@ pub fn process(
     let disable_rich = config
         .getattr("disable_rich_text_translate")?
         .extract::<bool>()?;
+    let translate_figures = config.getattr("translate_figure_text")?.extract::<bool>()?;
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
     let (facts, mut jobs, page_lengths) = pages_and_jobs(
         &document,
@@ -403,6 +413,7 @@ pub fn process(
         !disable_rich,
         min_length,
         mapper,
+        translate_figures,
     )?;
     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
         (
@@ -465,8 +476,10 @@ pub fn process(
             .iter()
             .filter_map(|id| by_id.get(&(id.page, id.index)).cloned())
             .collect::<Vec<_>>();
+        let min_length = stage::shortest_text(batch.kind_of_text, min_length);
         let mut inputs = Vec::new();
         let mut json_items = Vec::new();
+        let mut places = Vec::new();
         let mut skipped_count = 0;
         let mut prepare_error = None;
         for job in &work_jobs {
@@ -488,8 +501,12 @@ pub fn process(
                 .flatten();
             inputs.push(input.text.clone());
             json_items.push((input.text.clone(), label, hint));
+            places.push(match facts[job.page][job.paragraph].region {
+                Some(regions::Region::Table { x, y, .. }) => Some((x, y)),
+                Some(regions::Region::Figure) | None => None,
+            });
         }
-        let serialized = stage::batch_json(&json_items, formula_hints);
+        let serialized = stage::batch_json(&json_items, &places, formula_hints);
         let matching_text = json_items
             .iter()
             .map(|(input, _, _)| input.as_str())
@@ -515,7 +532,7 @@ pub fn process(
             title,
             local_title,
             &glossaries,
-            batch.continued,
+            batch.kind_of_text,
         );
         let title_context = title_value.cloned();
         let local_title_context = local_title_value.cloned();
@@ -790,6 +807,7 @@ pub fn process(
                     let (batch_index, _prompt, inputs, response) =
                         joined.map_err(py_error)??;
                     let work = &by_batch[batch_index];
+                    let min_length = stage::shortest_text(work.batch.kind_of_text, min_length);
                     if !work.admitted.load(Ordering::Acquire) {
                         continue;
                     }
@@ -800,7 +818,11 @@ pub fn process(
                         }
                         None => (String::new(), None, None),
                     };
-                    let parsed = stage::interpret_response(&response, &inputs, false);
+                    let parsed = stage::interpret_response(
+                        &response,
+                        &inputs,
+                        work.batch.kind_of_text,
+                    );
                     let outer_error = request_error.is_some() || parsed.error.is_some();
                     counters_out.0.fetch_add(parsed.ok_count, Ordering::Relaxed);
                     counters_out.1.fetch_add(
@@ -816,11 +838,20 @@ pub fn process(
                     for item in parsed.items {
                         item_outputs.push((item.id, item.output));
                     }
-                    if work.batch.continued {
+                    if work.batch.kind_of_text == stage::TextKind::Continued {
                         item_outputs.sort_by_key(|(id, _): &(usize, String)| *id);
                         for cut in 1..item_outputs.len() {
                             let (before, after) = item_outputs.split_at_mut(cut);
                             split_paragraphs::tidy_cut(&mut before[cut - 1].1, &mut after[0].1);
+                        }
+                    }
+                    // The same words in a table get the same translation.
+                    if work.batch.kind_of_text == stage::TextKind::Table {
+                        let mut known = HashMap::<&str, String>::new();
+                        for (id, output) in &mut item_outputs {
+                            if let Some(input) = inputs.get(*id) {
+                                *output = known.entry(input).or_insert_with(|| output.clone()).clone();
+                            }
                         }
                     }
                     let llm_error = request_error.or(parsed.error);
@@ -832,7 +863,7 @@ pub fn process(
                     };
                     // When a piece of a cut paragraph is missing, its text may stand in the piece
                     // before, so then all the pieces are translated again on their own.
-                    let pieces_too_short = work.batch.continued.then(|| {
+                    let pieces_too_short = (work.batch.kind_of_text == stage::TextKind::Continued).then(|| {
                         let pieces = work
                             .jobs
                             .iter()
@@ -1016,7 +1047,7 @@ pub fn process(
                             );
                             let neighbor = |position: Option<usize>| {
                                 position
-                                    .filter(|_| work.batch.continued)
+                                    .filter(|_| work.batch.kind_of_text == stage::TextKind::Continued)
                                     .and_then(|position| inputs.get(position))
                                     .map(String::as_str)
                             };
