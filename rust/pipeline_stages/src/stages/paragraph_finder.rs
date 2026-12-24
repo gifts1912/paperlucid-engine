@@ -1,4 +1,5 @@
 //! Serial paragraph construction over `babeldoc-ir`.
+use super::code_blocks::{self, CodeLine};
 use super::inline_math::{combining_accent, starts_new_line};
 use super::paragraph_finder_inputs::{DebugIdSource, ParagraphFinderInputs};
 use super::tree_metrics::*;
@@ -682,6 +683,7 @@ fn process_page(
     for p in &mut paras {
         p.split_lines(lp_page.styles())?;
     }
+    keep_code_as_printed(&mut paras, &mut skipped, &lp_page, fonts);
     for p in &mut paras {
         add_spaces_to_lines(&mut p.lines)?;
         p.spacing()?;
@@ -1047,6 +1049,90 @@ fn split_at_line_returns(
         out.last_mut().unwrap().push(c);
     }
     out
+}
+
+/// Moves program listings and algorithms out of the paragraphs, so that they stay as printed.
+fn keep_code_as_printed(
+    paras: &mut Vec<WorkingParagraph>,
+    skipped: &mut Vec<ParagraphFinderCharacter>,
+    page: &LayoutParserIrPage,
+    fonts: &FontPool,
+) {
+    let mut monospace: HashSet<String> = HashSet::new();
+    for &id in page
+        .fonts()
+        .iter()
+        .chain(page.xobjects().iter().flat_map(|x| x.fonts()))
+    {
+        if let Some(font) = fonts.try_get(id)
+            && (code_blocks::is_monospace_font(&font.name)
+                || font.style_flags.monospace == Some(true))
+        {
+            monospace.insert(font.source_key.clone());
+        }
+    }
+    let mut lines = Vec::new();
+    for (paragraph, p) in paras.iter().enumerate() {
+        for line in &p.lines {
+            let mut text = String::new();
+            let (mut glyphs, mut mono) = (0, 0);
+            let mut right = f64::INFINITY;
+            for c in line.characters() {
+                let value = glyph_text(c);
+                if value.trim().is_empty() {
+                    continue;
+                }
+                let b = c.bounding_box();
+                if b.x - right > 0.15 * (b.y2 - b.y) {
+                    text.push(' ');
+                }
+                right = b.x2;
+                text.push_str(&value);
+                glyphs += 1;
+                if page
+                    .styles()
+                    .get(*c.style())
+                    .font_key
+                    .as_ref()
+                    .is_some_and(|key| monospace.contains(key))
+                {
+                    mono += 1;
+                }
+            }
+            if glyphs > 0 {
+                lines.push(CodeLine {
+                    paragraph,
+                    text,
+                    bounding_box: *line.bounding_box(),
+                    glyphs,
+                    monospace: mono,
+                });
+            }
+        }
+    }
+    let rules: Vec<BoundingBox> = page
+        .curves()
+        .iter()
+        .map(|c| *c.bounding_box())
+        .filter(|b| b.y2 - b.y < 2. && b.x2 - b.x > 100.)
+        .collect();
+    let code = code_blocks::find(paras.len(), &lines, &rules);
+    if !code.contains(&true) {
+        return;
+    }
+    let mut kept = Vec::with_capacity(paras.len());
+    for (p, is_code) in std::mem::take(paras).into_iter().zip(code) {
+        if is_code {
+            log::debug!(target: LOG_TARGET, "Kept a code block as printed: {:?}", p.bounding_box);
+            for line in p.lines {
+                skipped.extend(line.characters().iter().cloned());
+            }
+            skipped.extend(p.direct_chars);
+        } else {
+            kept.push(p);
+        }
+    }
+    *paras = kept;
 }
 
 fn fix_overlap(

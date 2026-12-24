@@ -1,5 +1,6 @@
 pub mod add_debug_information;
 pub mod cid_char;
+pub mod code_blocks;
 pub mod inline_math;
 pub mod invisible_text_filter;
 pub mod layout_parser;
