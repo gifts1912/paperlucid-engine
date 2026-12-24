@@ -1,4 +1,5 @@
 //! Serial formula/style classification over `babeldoc-ir`.
+use super::inline_math;
 use super::styles_and_formulas_config::StylesAndFormulasConfig;
 use super::tree_metrics::*;
 use crate::shared::formula_helper as fh;
@@ -61,6 +62,7 @@ fn classify_characters_in_composition(
     characters: &[ParagraphFinderCharacter],
     styles: &StylePool,
     formula_font_ids: &BTreeSet<String>,
+    italic_font_ids: &BTreeSet<String>,
     first_is_bullet_so_far: bool,
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
@@ -192,6 +194,43 @@ fn classify_characters_in_composition(
         char_reasons.push(reasons);
     }
 
+    let glyphs: Vec<inline_math::Glyph> = characters
+        .iter()
+        .enumerate()
+        .map(|(index, c)| {
+            let text = char_unicode_for_formula(c).unwrap_or_default();
+            let style = styles.get(*c.style());
+            let accent = inline_math::is_spacing_accent(&text) && !text.is_ascii();
+            let b = c.bounding_box();
+            // Digits, brackets and bullets are common in sentences.
+            let ordinary = text.is_empty()
+                || text
+                    .chars()
+                    .all(|c| "0123456789[]•,.;:()%/ -–—".contains(c));
+            let strong = accent
+                || (is_formula_tags[index]
+                    && (has_formula_layout(c) || corner_mark_flags[index] || !ordinary));
+            inline_math::Glyph {
+                x: b.x,
+                x2: b.x2,
+                y: b.y,
+                size: style.font_size.unwrap_or(0.).abs(),
+                italic: style
+                    .font_key
+                    .as_ref()
+                    .is_some_and(|key| italic_font_ids.contains(key)),
+                formula: is_formula_tags[index] || accent,
+                strong: strong && !text.trim().is_empty(),
+                text,
+            }
+        })
+        .collect();
+    let is_formula_tags = if characters.iter().any(|c| *c.vertical()) {
+        is_formula_tags
+    } else {
+        inline_math::group(&glyphs)
+    };
+
     Ok((
         is_formula_tags
             .into_iter()
@@ -269,7 +308,9 @@ fn flat_curve_formula_score(curve_box: &BoundingBox, formula_box: &BoundingBox) 
         0.0
     };
     let coverage = overlap / formula_width;
-    Some(ratio + 0.1 * coverage - 0.02 * distance)
+    // The bar of a radical or an overline reaches a little past its own formula, while the
+    // formula on the line above covers it completely. Distance has to decide between them.
+    Some(ratio + 0.1 * coverage - 0.12 * distance)
 }
 
 fn calculate_element_formula_distance(element_box: &BoundingBox, formula_box: &BoundingBox) -> f64 {
@@ -450,6 +491,14 @@ fn classify(
         return Ok(());
     }
     let (page_ids, xs) = font_ids(page, fonts, config)?;
+    let italic: BTreeSet<String> = page
+        .fonts()
+        .iter()
+        .chain(page.xobjects().iter().flat_map(|x| x.fonts()))
+        .filter_map(|&id| fonts.try_get(id))
+        .filter(|f| f.style_flags.italic == Some(true) || f.name.to_lowercase().contains("ital"))
+        .map(|f| f.source_key.clone())
+        .collect();
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
             continue;
@@ -475,6 +524,7 @@ fn classify(
                 &characters,
                 page.styles(),
                 ids,
+                &italic,
                 first_bullet,
             )?;
             first_bullet = bullet;
@@ -520,7 +570,31 @@ fn classify(
     Ok(())
 }
 
-fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
+/// Tells the commas that separate two formulas in a sentence from the commas inside a formula,
+/// such as `x_{i,t}` or `1, ..., n`.
+fn sentence_commas(cs: &[ParagraphFinderCharacter], styles: &StylePool) -> Vec<bool> {
+    let size = |c: &ParagraphFinderCharacter| styles.get(*c.style()).font_size.unwrap_or(0.).abs();
+    let base = cs.iter().map(size).fold(0., f64::max);
+    (0..cs.len())
+        .map(|i| {
+            if cs[i].char_unicode_cow().as_deref() != Some(",") || size(&cs[i]) < 0.85 * base {
+                return false;
+            }
+            cs[i + 1..]
+                .iter()
+                .find(|c| c.char_unicode_cow().is_some_and(|t| !t.trim().is_empty()))
+                .is_none_or(|next| {
+                    let gap = next.bounding_box().x - cs[i].bounding_box().x2;
+                    gap >= inline_math::SENTENCE_COMMA_GAP * base
+                })
+        })
+        .collect()
+}
+
+fn comma_formulas(
+    page: &ParagraphFinderIrPage,
+    paragraphs: &mut [LocalParagraph],
+) -> Result<(), StageError> {
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
             continue;
@@ -546,7 +620,9 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
             let mut level = 0usize;
             let line_id = f.line_id;
             let reasons = f.protection_reasons;
-            for ch in f.characters {
+            let corner = f.is_corner_mark;
+            let sentence = sentence_commas(&f.characters, page.styles());
+            for (ch, in_sentence) in f.characters.into_iter().zip(sentence) {
                 let text = ch.char_unicode_cow();
                 let s = text.as_deref();
                 if s.is_some_and(|s| LEFT_BRACKET.contains(&s)) {
@@ -555,23 +631,23 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 } else if s.is_some_and(|s| RIGHT_BRACKET.contains(&s)) {
                     level = level.saturating_sub(1);
                     current.push(ch);
-                } else if s == Some(",") && level == 0 {
+                } else if s == Some(",") && level == 0 && in_sentence {
                     if !current.is_empty() {
                         out.push(make_local_comp(
                             std::mem::take(&mut current),
                             true,
                             line_id,
-                            false,
+                            corner,
                             reasons.clone(),
                         )?);
-                        out.push(make_local_comp(vec![ch], false, None, false, Vec::new())?);
                     }
+                    out.push(make_local_comp(vec![ch], false, None, false, Vec::new())?);
                 } else {
                     current.push(ch);
                 }
             }
             if !current.is_empty() {
-                out.push(make_local_comp(current, true, line_id, false, reasons)?);
+                out.push(make_local_comp(current, true, line_id, corner, reasons)?);
             }
         }
         p.compositions = out;
@@ -668,7 +744,37 @@ fn is_cid_zero_or_synthetic(c: &ParagraphFinderCharacter) -> bool {
     }
 }
 
-fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
+/// The baseline of a formula without a neighbouring word: the height that most of its full-size
+/// characters share.
+fn baseline(cs: &[ParagraphFinderCharacter], styles: &StylePool) -> Option<f64> {
+    let size = |c: &ParagraphFinderCharacter| styles.get(*c.style()).font_size.unwrap_or(0.).abs();
+    let base = cs.iter().map(size).fold(0., f64::max);
+    let mut heights: Vec<(f64, usize)> = Vec::new();
+    for c in cs {
+        if size(c) < 0.95 * base
+            || !c
+                .char_unicode_cow()
+                .is_some_and(|t| !t.is_empty() && t.chars().all(char::is_alphanumeric))
+        {
+            continue;
+        }
+        let y = c.bounding_box().y;
+        match heights
+            .iter_mut()
+            .find(|(other, _)| (other - y).abs() < 0.1)
+        {
+            Some((_, count)) => *count += 1,
+            None => heights.push((y, 1)),
+        }
+    }
+    let most = heights.iter().map(|(_, count)| *count).max()?;
+    heights
+        .into_iter()
+        .find(|(_, count)| *count == most)
+        .map(|(y, _)| y)
+}
+
+fn offsets(paragraphs: &mut [LocalParagraph], styles: &StylePool) -> Result<(), StageError> {
     for p in paragraphs {
         if !p.has_debug_id
             || *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip
@@ -724,7 +830,15 @@ fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
             } else {
                 xo
             };
-            let yo = left.or(right).map_or(0., |((_, y1, _, _), _)| fb.y - y1);
+            let own_baseline = match &p.compositions[i] {
+                LocalComposition::Formula(f) => baseline(&f.characters, styles),
+                _ => None,
+            };
+            let yo = left
+                .or(right)
+                .map(|((_, y1, _, _), _)| y1)
+                .or(own_baseline)
+                .map_or(0., |y1| fb.y - y1);
             let yo = if yo.abs() < 0.1 { 0. } else { yo };
             if let LocalComposition::Formula(f) = &mut p.compositions[i] {
                 f.x_offset = xo;
@@ -1247,10 +1361,10 @@ pub fn process(
         let mut forms = pf_page.forms().clone();
 
         classify(&pf_page, document.fonts(), config, &mut local_paras)?;
-        comma_formulas(&mut local_paras)?;
+        comma_formulas(&pf_page, &mut local_paras)?;
         merge_formulas(&mut local_paras)?;
         if !config.skip_formula_offset_calculation {
-            offsets(&mut local_paras)?;
+            offsets(&mut local_paras, pf_page.styles())?;
         }
         translatable(&mut local_paras)?;
         update_all(&mut local_paras)?;
@@ -1259,7 +1373,7 @@ pub fn process(
             remove_lines(pf_page.layouts(), &local_paras, &mut curves, config)?;
         }
         if !config.skip_formula_offset_calculation {
-            offsets(&mut local_paras)?;
+            offsets(&mut local_paras, pf_page.styles())?;
         }
         update_all(&mut local_paras)?;
 

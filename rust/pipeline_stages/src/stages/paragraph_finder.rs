@@ -1,4 +1,5 @@
 //! Serial paragraph construction over `babeldoc-ir`.
+use super::inline_math::{combining_accent, starts_new_line};
 use super::paragraph_finder_inputs::{DebugIdSource, ParagraphFinderInputs};
 use super::tree_metrics::*;
 use crate::shared::layout_helper::{
@@ -13,7 +14,7 @@ use babeldoc_ir::{
     ParagraphFinderCharacter, ParagraphFinderCharacterPayload, ParagraphFinderDebugRectangle,
     ParagraphFinderIrDocument, ParagraphFinderIrPage, ParagraphFinderLayoutRegion,
     ParagraphFinderLine, ParagraphFinderParagraph, ParagraphFinderParagraphContent, ParagraphId,
-    ParagraphLayoutRole, ParagraphOrigin, RenderOrder, RenderScope, UnicodeDecodeStatus,
+    ParagraphLayoutRole, ParagraphOrigin, RenderOrder, RenderScope, StylePool, UnicodeDecodeStatus,
 };
 use log::{error, warn};
 use regex::Regex;
@@ -202,18 +203,38 @@ impl WorkingParagraph {
         Ok(())
     }
 
-    fn split_lines(&mut self) -> Result<(), StageError> {
+    fn split_lines(&mut self, styles: &StylePool) -> Result<(), StageError> {
         if self.direct_chars.is_empty() {
             return Ok(());
         }
         let cs = std::mem::take(&mut self.direct_chars);
-        let bounds = cs
+        let mut bounds = cs
             .iter()
             .map(|c| {
                 let b = char_visual(c)?;
                 Ok((b.y, b.y2))
             })
             .collect::<Result<Vec<_>, StageError>>()?;
+        // The hat of a letter floats above the line. It belongs to the line of its letter.
+        for i in 0..cs.len() {
+            if combining_accent(&glyph_text(&cs[i])).is_none() {
+                continue;
+            }
+            let a = cs[i].bounding_box();
+            let middle = (a.x + a.x2) / 2.;
+            let over = |j: usize| {
+                let b = cs[j].bounding_box();
+                middle > b.x - 1.
+                    && middle < b.x2 + 1.
+                    && (a.y - b.y).abs() < 1.5 * (b.y2 - b.y)
+                    && !glyph_text(&cs[j]).trim().is_empty()
+            };
+            if i + 1 < cs.len() && over(i + 1) {
+                bounds[i] = bounds[i + 1];
+            } else if i > 0 && over(i - 1) {
+                bounds[i] = bounds[i - 1];
+            }
+        }
         let min = bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
         let max = bounds.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);
         let step = 0.25;
@@ -261,6 +282,12 @@ impl WorkingParagraph {
             }
             lists[slot].push(ch);
         }
+        // Deep subscripts leave no white gap between two printed lines. The return to the left
+        // margin still separates them.
+        let lists = lists
+            .into_iter()
+            .flat_map(|cs| split_at_line_returns(cs, styles))
+            .collect::<Vec<_>>();
         let mut existing = std::mem::take(&mut self.lines);
         for cs in lists {
             if !cs.is_empty() {
@@ -543,7 +570,8 @@ fn process_page(
     let mut paras: Vec<WorkingParagraph> = Vec::new();
     let mut current_layout = None::<Layout>;
     let mut skipped = Vec::new();
-    for (idx, raw_ch) in raw_chars.iter().cloned().enumerate() {
+    let mut placed = Vec::with_capacity(raw_chars.len());
+    for raw_ch in raw_chars.iter().cloned() {
         let ch_temp_payload = match raw_ch.payload().clone() {
             babeldoc_ir::LayoutParserCharacterPayload::SourceGlyph {
                 cid,
@@ -565,6 +593,11 @@ fn process_page(
         let layout = lh::get_character_layout(&ch, &index, &map)?;
         let fid = lh::is_character_in_formula_layout(&ch, &index, &map)?;
         ch.set_formula_layout_id(fid);
+        placed.push((ch, layout));
+    }
+    reclaim_stray_letters(&mut placed, lp_page.styles());
+    compose_accents(&mut placed, lp_page.styles());
+    for (idx, (ch, layout)) in placed.into_iter().enumerate() {
         if pre_skipped.contains(&idx)
             || !lh::is_text_layout(layout.as_ref())
             || is_skipped_cid_122_125(&ch)
@@ -647,7 +680,7 @@ fn process_page(
     }
 
     for p in &mut paras {
-        p.split_lines()?;
+        p.split_lines(lp_page.styles())?;
     }
     for p in &mut paras {
         add_spaces_to_lines(&mut p.lines)?;
@@ -854,6 +887,166 @@ fn process_page(
         curves,
         forms,
     ))
+}
+
+type PlacedCharacter = (ParagraphFinderCharacter, Option<Layout>);
+
+fn glyph_text(c: &ParagraphFinderCharacter) -> String {
+    c.char_unicode_cow()
+        .map(|s| s.into_owned())
+        .unwrap_or_default()
+}
+
+fn glyph_size(c: &ParagraphFinderCharacter, styles: &StylePool) -> f64 {
+    styles.get(*c.style()).font_size.unwrap_or(0.).abs()
+}
+
+/// Returns a tall letter to its own line when the box of a neighbouring formula, table or figure
+/// reaches over the top or the bottom of that line. Without this, single letters of a sentence
+/// stay behind in the original position.
+fn reclaim_stray_letters(placed: &mut [PlacedCharacter], styles: &StylePool) {
+    const LONGEST_RUN: usize = 3;
+    let solid: Vec<usize> = (0..placed.len())
+        .filter(|&i| !glyph_text(&placed[i].0).trim().is_empty())
+        .collect();
+    // Distance to the next character on the same baseline, in units of the text size.
+    let gap = |placed: &[PlacedCharacter], k: usize| -> f64 {
+        let (a, b) = (&placed[solid[k]].0, &placed[solid[k + 1]].0);
+        let (sa, sb) = (glyph_size(a, styles), glyph_size(b, styles));
+        let (ba, bb) = (a.bounding_box(), b.bounding_box());
+        if char_scope(a) != char_scope(b)
+            || (sa - sb).abs() > 0.1 * sa
+            || (ba.y - bb.y).abs() > 0.1 * sa
+            || bb.x < ba.x
+        {
+            return f64::INFINITY;
+        }
+        (bb.x - ba.x2) / sa.max(1.)
+    };
+    let mut k = 0;
+    while k < solid.len() {
+        let layout = placed[solid[k]].1.clone();
+        let mut end = k;
+        while end + 1 < solid.len() && placed[solid[end + 1]].1 == layout && gap(placed, end) < 1. {
+            end += 1;
+        }
+        let run = k..=end;
+        k = end + 1;
+        if end + 1 - run.start() > LONGEST_RUN || lh::is_text_layout(layout.as_ref()) {
+            continue;
+        }
+        let before = (*run.start() > 0).then(|| (*run.start() - 1, gap(placed, run.start() - 1)));
+        let after = (end + 1 < solid.len()).then(|| (end + 1, gap(placed, end)));
+        let text = |side: Option<(usize, f64)>, limit: f64| {
+            side.filter(|(_, g)| *g < limit)
+                .and_then(|(i, _)| placed[solid[i]].1.clone())
+                .filter(|l| lh::is_text_layout(Some(l)))
+        };
+        let owner = match (text(before, 1.), text(after, 1.)) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => text(before, 0.12).or_else(|| text(after, 0.12)),
+        };
+        if let Some(owner) = owner {
+            for i in run {
+                placed[solid[i]].1 = Some(owner.clone());
+            }
+        }
+    }
+}
+
+/// TeX fonts without accented letters print `é` as an accent and an `e`. Inside a word the two
+/// become one letter, so the accent is neither taken for a formula nor lost in translation.
+fn compose_accents(placed: &mut [PlacedCharacter], styles: &StylePool) {
+    let letter = |c: &ParagraphFinderCharacter| {
+        let text = glyph_text(c);
+        let mut chars = text.chars();
+        matches!((chars.next(), chars.next()), (Some(c), None) if c.is_alphabetic())
+    };
+    let joined = |a: &ParagraphFinderCharacter, b: &ParagraphFinderCharacter| {
+        let (sa, sb) = (glyph_size(a, styles), glyph_size(b, styles));
+        letter(a)
+            && letter(b)
+            && (sa - sb).abs() < 0.1 * sa
+            && (a.bounding_box().y - b.bounding_box().y).abs() < 0.1 * sa
+            && (b.bounding_box().x - a.bounding_box().x2).abs() < 0.12 * sa
+    };
+    for i in 0..placed.len().saturating_sub(1) {
+        let Some(mark) = combining_accent(&glyph_text(&placed[i].0)) else {
+            continue;
+        };
+        let (accent, base) = (&placed[i].0, &placed[i + 1].0);
+        let (a, b) = (accent.bounding_box(), base.bounding_box());
+        let middle = (a.x + a.x2) / 2.;
+        let in_word = (i > 0 && joined(&placed[i - 1].0, base))
+            || (i + 2 < placed.len() && joined(base, &placed[i + 2].0));
+        if !letter(base) || !in_word || middle < b.x - 1. || middle > b.x2 + 1. {
+            continue;
+        }
+        let composed = lh::normalize_unicode_nfkc(&format!("{}{mark}", glyph_text(base)));
+        if composed.chars().count() != 1 {
+            continue;
+        }
+        for (index, text) in [(i, String::new()), (i + 1, composed)] {
+            let c = &placed[index].0;
+            let ParagraphFinderCharacterPayload::SourceGlyph {
+                cid,
+                visual_bbox,
+                scope,
+                render_mode,
+                visibility,
+                ..
+            } = c.payload().clone()
+            else {
+                continue;
+            };
+            placed[index].0 = ParagraphFinderCharacter::new(
+                *c.style(),
+                *c.bounding_box(),
+                c.render_order().clone(),
+                *c.advance(),
+                *c.vertical(),
+                *c.scale(),
+                *c.is_debug_overlay(),
+                *c.formula_layout_id(),
+                ParagraphFinderCharacterPayload::SourceGlyph {
+                    cid,
+                    decode: UnicodeDecodeStatus::Decoded { text },
+                    visual_bbox,
+                    scope,
+                    render_mode,
+                    visibility,
+                },
+            );
+        }
+    }
+}
+
+fn split_at_line_returns(
+    cs: Vec<ParagraphFinderCharacter>,
+    styles: &StylePool,
+) -> Vec<Vec<ParagraphFinderCharacter>> {
+    let size = cs.iter().map(|c| glyph_size(c, styles)).fold(0., f64::max);
+    let mut out: Vec<Vec<ParagraphFinderCharacter>> = Vec::new();
+    let mut previous: Option<BoundingBox> = None;
+    let mut left = f64::INFINITY;
+    for c in cs {
+        let b = *c.bounding_box();
+        let blank = space(&glyph_text(&c));
+        let returns = !blank
+            && previous.is_some_and(|p| {
+                starts_new_line(p.x, p.y, b.x, b.y, size) && b.y < p.y && b.x < left + 3. * size
+            });
+        if returns || out.is_empty() {
+            out.push(Vec::new());
+            left = f64::INFINITY;
+        }
+        if !blank {
+            previous = Some(b);
+            left = left.min(b.x);
+        }
+        out.last_mut().unwrap().push(c);
+    }
+    out
 }
 
 fn fix_overlap(

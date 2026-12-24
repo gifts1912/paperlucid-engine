@@ -270,6 +270,17 @@ fn base64_decode_python_tolerant(input: &str) -> Result<Vec<u8>, FormulaHelperEr
     Ok(output)
 }
 
+/// The right edge of a glyph. Some symbol fonts report a glyph box that covers only a part of a
+/// wide arrow or operator; the advance width is the better measure then.
+pub fn right_edge(visual: &BoundingBox, advance: &BoundingBox) -> f64 {
+    let width = advance.x2 - advance.x;
+    if width > 0.6 * (advance.y2 - advance.y) && width > 1.5 * (visual.x2 - visual.x) {
+        visual.x2.max(advance.x2)
+    } else {
+        visual.x2
+    }
+}
+
 pub fn compute_formula_bounding_box<C: CharacterLike>(
     characters: &[C],
 ) -> Result<BoundingBox, FormulaHelperError> {
@@ -283,7 +294,10 @@ pub fn compute_formula_bounding_box<C: CharacterLike>(
         let visual = character
             .char_visual_bbox()
             .ok_or(FormulaHelperError::MissingVisualBox)?;
-        xs.push((visual.x, visual.x2));
+        let right = character
+            .char_bounding_box()
+            .map_or(visual.x2, |advance| right_edge(&visual, &advance));
+        xs.push((visual.x, right));
         ys.push((visual.y, visual.y2));
         if !formular_height_ignore_char(character) {
             eligible_ys.push((visual.y, visual.y2));

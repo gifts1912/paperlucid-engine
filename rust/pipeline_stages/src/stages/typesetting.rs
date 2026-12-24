@@ -201,7 +201,7 @@ fn update_formula_data(f: &mut LocalFormula) -> Result<(), StageError> {
     for c in &f.pdf_character {
         let vb = need(c.visual_bbox, "formula character has no visual box")?;
         x = x.min(vb.x);
-        x2 = x2.max(vb.x2);
+        x2 = x2.max(crate::shared::formula_helper::right_edge(&vb, &c.r#box));
         if !eligible || !ignored(c) {
             y = y.min(vb.y);
             y2 = y2.max(vb.y2);
