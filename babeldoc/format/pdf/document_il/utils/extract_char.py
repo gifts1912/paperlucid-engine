@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 import pymupdf
 from rich.logging import RichHandler
-from sklearn.cluster import DBSCAN
 
 from babeldoc.const import get_process_pool
 from babeldoc.format.pdf.document_il import il_version_1
@@ -50,6 +49,28 @@ MERGE_ADJACENCY_GAP_MULTIPLIER = 1.5
 
 
 # --- End of Parameters ---
+
+
+def _cluster_labels(points: np.ndarray, eps: float) -> list[int]:
+    """Group points that are connected by steps of at most `eps` (Manhattan distance).
+
+    Same labels as scikit-learn's DBSCAN with min_samples=1.
+    """
+    labels = [-1] * len(points)
+    label = 0
+    for start in range(len(points)):
+        if labels[start] != -1:
+            continue
+        labels[start] = label
+        queue = [start]
+        while queue:
+            distances = np.abs(points - points[queue.pop()]).sum(axis=1)
+            for index in np.flatnonzero(distances <= eps):
+                if labels[index] == -1:
+                    labels[index] = label
+                    queue.append(int(index))
+        label += 1
+    return labels
 
 
 def parse_pdf(
@@ -273,12 +294,11 @@ def _cluster_by_axis(chars: list[tuple[il_version_1.Box, str, bool]], orientatio
         )
 
         if centroids.size > 0:
-            db = DBSCAN(eps=eps, min_samples=1, metric="manhattan").fit(centroids)
+            labels = _cluster_labels(centroids, eps)
 
             line_groups = defaultdict(list)
-            for i, label in enumerate(db.labels_):
-                if label != -1:
-                    line_groups[label].append(band[i])
+            for i, label in enumerate(labels):
+                line_groups[label].append(band[i])
 
             for _, line in line_groups.items():
                 line.sort(key=get_main_start)
@@ -321,13 +341,12 @@ def _cluster_by_axis(chars: list[tuple[il_version_1.Box, str, bool]], orientatio
                     for c in line.chars
                 ]
             )
-            db = DBSCAN(
-                eps=max_char_secondary_size * LINE_SPLIT_DBSCAN_EPS_MULTIPLIER,
-                min_samples=1,
-            ).fit(centers)
+            labels = _cluster_labels(
+                centers, max_char_secondary_size * LINE_SPLIT_DBSCAN_EPS_MULTIPLIER
+            )
 
             sub_lines = defaultdict(list)
-            for i, label in enumerate(db.labels_):
+            for i, label in enumerate(labels):
                 sub_lines[label].append(line.chars[i])
 
             for _, sub_line_chars in sub_lines.items():

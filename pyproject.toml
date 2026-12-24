@@ -37,14 +37,11 @@ dependencies = [
     "msgpack>=1.1.0",
     "pydantic>=2.10.6",
     "tenacity>=9.0.0",
-    "scikit-image>=0.25.2",
     "freetype-py>=2.5.1",
     "tiktoken>=0.9.0",
     "opencv-python-headless>=4.10.0.84",
     "hyperscan>=0.7.13",
     "chardet>=5.2.0",
-    "scipy>=1.15.3",
-    "scikit-learn>=1.7.1",
 ]
 
 [project.optional-dependencies]

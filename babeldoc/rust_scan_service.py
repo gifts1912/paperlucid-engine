@@ -8,11 +8,39 @@ import re
 import cv2
 import numpy as np
 import pymupdf
-from skimage.metrics import structural_similarity
 
 from babeldoc.format.pdf.document_il.utils.raster_geometry import with_pixel_budget
 
 logger = logging.getLogger("babeldoc.format.pdf.document_il.midend.detect_scanned_file")
+
+
+def structural_similarity(before: np.ndarray, after: np.ndarray) -> float:
+    """Mean SSIM of two 8-bit gray images: 7x7 window, sample covariance.
+
+    Same value as `skimage.metrics.structural_similarity` with its defaults.
+    """
+    size = 7
+    if before.shape != after.shape:
+        raise ValueError("Input images must have the same dimensions.")
+    if min(before.shape) < size:
+        raise ValueError("The images are smaller than the 7x7 window.")
+    x = before.astype(np.float64)
+    y = after.astype(np.float64)
+
+    def mean(image):
+        return cv2.blur(image, (size, size), borderType=cv2.BORDER_REFLECT)
+
+    norm = size**2 / (size**2 - 1)
+    ux, uy = mean(x), mean(y)
+    vx = norm * (mean(x * x) - ux * ux)
+    vy = norm * (mean(y * y) - uy * uy)
+    vxy = norm * (mean(x * y) - ux * uy)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    ssim = ((2 * ux * uy + c1) * (2 * vxy + c2)) / (
+        (ux**2 + uy**2 + c1) * (vx + vy + c2)
+    )
+    pad = (size - 1) // 2
+    return float(ssim[pad:-pad, pad:-pad].mean())
 
 
 class ScanFileService:

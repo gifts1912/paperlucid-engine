@@ -15,3 +15,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | 2026-12-23 | Abbreviations stay as they are: the term extraction no longer guesses an expansion, and an abbreviation that the paper defines keeps its letters in the translation. 缩写保持原样：抽取术语时不再猜测缩写的全称，论文里定义过的缩写在译文中保留原字母。 |
 | 2026-12-23 | Inline formulas are kept in one piece: variables, brackets, function names and accents join the symbols beside them, letters taken by a neighbouring box return to their line, and wide symbols get their full width. 行内公式保持完整：变量、括号、函数名、重音并入相邻的符号；被旁边框抢走的字母归回原行；宽符号按完整宽度排版。 |
 | 2026-12-23 | Program listings and algorithms stay as printed instead of being joined into one paragraph and translated. 代码和算法块按原样保留，不再并成一段去翻译。 |
+| 2026-12-23 | Dropped scikit-learn, scikit-image and scipy; the two functions that were used are now in the program and give the same results. 去掉 scikit-learn、scikit-image、scipy，用到的两个函数改为自带实现，结果一致。 |
