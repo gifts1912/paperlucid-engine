@@ -1,0 +1,143 @@
+"""Translate one PDF as a child process: `python -m babeldoc.tools.job`.
+
+The caller writes one line of JSON, the request, to standard input and keeps the pipe
+open. The job answers with one JSON object per line on standard output; the log goes to
+standard error. When the pipe is closed, because the caller cancelled or is gone, the job
+stops. This works on Windows too, and everything except the model runs on this computer.
+
+Request:  {"input": path, "output_dir": path, "work_dir": path, "base_url": url,
+           "api_key": key, "model": name, "lang_in": "en", "lang_out": "zh-CN",
+           "pages": "1-3" or null, "workers": 30, "ignore_cache": false}
+Answers:  {"type": "ready"}
+          {"type": "progress", "stage": name, "current": n, "total": n, "overall": 0-100}
+          {"type": "finish", "mono": path, "dual": path, "seconds": n, "tokens": n}
+          {"type": "error", "code": name, "message": text}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import multiprocessing as mp
+import os
+import sys
+import threading
+
+logger = logging.getLogger(__name__)
+
+
+def _take_over_stdout():
+    """Keep the real standard output for the answers; everything else prints to stderr."""
+    answers = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    lock = threading.Lock()
+
+    def send(**message) -> None:
+        with lock:
+            answers.write(json.dumps(message, ensure_ascii=False) + "\n")
+            answers.flush()
+
+    return send
+
+
+def _stop_with_the_caller() -> None:
+    while sys.stdin.buffer.read(4096):
+        pass
+    for child in mp.active_children():
+        child.kill()
+    os._exit(3)
+
+
+def _translate(request: dict, send) -> None:
+    import babeldoc.format.pdf.high_level as high_level
+    from babeldoc.docvision.doclayout import DocLayoutModel
+    from babeldoc.format.pdf.translation_config import TranslationConfig
+    from babeldoc.format.pdf.translation_config import WatermarkOutputMode
+    from babeldoc.translator.translator import OpenAITranslator
+    from babeldoc.translator.translator import set_translate_rate_limiter
+
+    high_level.init()
+    workers = int(request.get("workers") or 30)
+    lang_in = request.get("lang_in") or "en"
+    lang_out = request.get("lang_out") or "zh-CN"
+    translator = OpenAITranslator(
+        lang_in=lang_in,
+        lang_out=lang_out,
+        model=request["model"],
+        base_url=request["base_url"],
+        api_key=request["api_key"],
+        ignore_cache=bool(request.get("ignore_cache")),
+    )
+    set_translate_rate_limiter(workers)
+    layout = DocLayoutModel.load_onnx()
+    config = TranslationConfig(
+        input_file=request["input"],
+        output_dir=request["output_dir"],
+        working_dir=request["work_dir"],
+        translator=translator,
+        lang_in=lang_in,
+        lang_out=lang_out,
+        pages=request.get("pages"),
+        qps=workers,
+        pool_max_workers=workers,
+        doc_layout_model=layout,
+        watermark_output_mode=WatermarkOutputMode.NoWatermark,
+        report_interval=0.3,
+    )
+    getattr(layout, "init_font_mapper", lambda _config: None)(config)
+    send(type="ready")
+
+    async def run():
+        async for event in high_level.async_translate(config):
+            kind = event.get("type")
+            if kind == "finish":
+                result = event["translate_result"]
+                send(
+                    type="finish",
+                    mono=str(result.mono_pdf_path),
+                    dual=str(result.dual_pdf_path),
+                    seconds=round(result.total_seconds, 1),
+                    tokens=translator.token_count.value,
+                )
+                return
+            if kind == "error":
+                raise RuntimeError(str(event.get("error")))
+            if "overall_progress" in event:
+                send(
+                    type="progress",
+                    stage=event.get("stage"),
+                    current=event.get("stage_current"),
+                    total=event.get("stage_total"),
+                    overall=round(event["overall_progress"], 1),
+                )
+        raise RuntimeError("the translation ended without a result")
+
+    asyncio.run(run())
+
+
+def main() -> int:
+    send = _take_over_stdout()
+    logging.basicConfig(level=logging.INFO)
+    for name in ("httpx", "httpcore", "openai", "peewee"):
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+    try:
+        request = json.loads(sys.stdin.buffer.readline())
+        for name in ("output_dir", "work_dir"):
+            os.makedirs(request[name], exist_ok=True)
+        threading.Thread(target=_stop_with_the_caller, daemon=True).start()
+        _translate(request, send)
+        return 0
+    except Exception as error:
+        logger.exception("The job failed")
+        send(type="error", code=type(error).__name__, message=str(error)[:500])
+        return 1
+
+
+if __name__ == "__main__":
+    mp.set_start_method("spawn")
+    code = main()
+    sys.stderr.flush()
+    # Model and worker threads that are still open must not keep the process alive.
+    os._exit(code)
