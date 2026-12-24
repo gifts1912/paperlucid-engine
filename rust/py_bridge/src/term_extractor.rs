@@ -84,6 +84,9 @@ pub fn process(
         output_path(config, "term_extractor_freq.json")?,
         output_path(config, "auto_extractor_glossary.csv")?,
     ];
+    for text in pages.iter().flatten().filter_map(|p| p.unicode.as_deref()) {
+        root.collect_abbreviations(text);
+    }
     let start = usage_counters(translator_service.bind(py))?;
     let glossaries = root.user_glossaries();
     let translator = translator_service.clone_ref(py);

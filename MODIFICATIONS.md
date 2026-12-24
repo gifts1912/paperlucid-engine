@@ -12,3 +12,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | --- | --- |
 | 2026-12-23 | Added this file and `.github/README.md`. No change to the program itself. 新增本文件和 `.github/README.md`，程序本身没有改动。 |
 | 2026-12-23 | Removed `.github/dependabot.yml`; dependencies are updated by hand after testing. No change to the program itself. 去掉依赖自动更新配置，改为测试后手动升级；程序本身没有改动。 |
+| 2026-12-23 | Abbreviations stay as they are: the term extraction no longer guesses an expansion, and an abbreviation that the paper defines keeps its letters in the translation. 缩写保持原样：抽取术语时不再猜测缩写的全称，论文里定义过的缩写在译文中保留原字母。 |

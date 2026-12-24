@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 
 use crate::shared::layout_helper::unicode::is_python_strip_whitespace;
+use crate::translation::abbreviations::looks_like_abbreviation;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GlossaryEntry {
@@ -147,6 +148,11 @@ impl Glossary {
                     mat.end(),
                     self.normalized_sources[index].as_str(),
                 )
+            })
+            // `IT` or `MAM` must not match the ordinary words `it` or `mam`.
+            .filter(|mat| {
+                let source = self.entries[mat.pattern().as_usize()].source.as_str();
+                !looks_like_abbreviation(source) || text.contains(source)
             })
             .filter_map(|mat| {
                 let index = mat.pattern().as_usize();

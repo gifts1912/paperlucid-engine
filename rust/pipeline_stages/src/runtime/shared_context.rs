@@ -1,8 +1,9 @@
 //! Per-document state shared by all split parts.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
+use crate::translation::abbreviations;
 use crate::translation::glossary::{Glossary, finalize_terms, normalize_source};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -29,6 +30,7 @@ struct State {
     user_glossaries: Vec<Glossary>,
     auto_extracted_glossary: Option<Glossary>,
     raw_extracted_terms: Vec<(String, String)>,
+    abbreviations: BTreeSet<String>,
     auto_enabled_ocr_workaround: bool,
     has_bg_ocr: bool,
     ocr_mode_snapshot: Option<OcrModeSnapshot>,
@@ -57,6 +59,7 @@ impl SharedContextRoot {
         state.user_glossaries = user_glossaries;
         state.auto_extracted_glossary = None;
         state.raw_extracted_terms.clear();
+        state.abbreviations.clear();
         state.unique_name = unique_auto_name(&state.user_glossaries);
         state.norm_terms = state
             .user_glossaries
@@ -119,6 +122,15 @@ impl SharedContextRoot {
             .push((source, target));
     }
 
+    /// Remembers the abbreviations that `text` defines, for all split parts of the document.
+    pub fn collect_abbreviations(&self, text: &str) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        abbreviations::defined_in(text, &mut state.abbreviations);
+    }
+
     pub fn raw_extracted_terms(&self) -> Vec<(String, String)> {
         self.0
             .lock()
@@ -148,9 +160,9 @@ impl SharedContextRoot {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let terms = abbreviations::freeze(&state.raw_extracted_terms, &state.abbreviations);
         state.auto_extracted_glossary =
-            finalize_terms(state.unique_name.clone(), &state.raw_extracted_terms)
-                .map_err(|error| error.to_string())?;
+            finalize_terms(state.unique_name.clone(), &terms).map_err(|error| error.to_string())?;
         Ok(())
     }
 
