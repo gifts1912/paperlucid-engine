@@ -1410,11 +1410,16 @@ impl Typesetting {
         };
         let mut scale = initial;
         let skip = if self.is_cjk { 1.5 } else { 1.3 };
+        // Two lines of Chinese do not fit where two lines of English were. In a list item or
+        // another short paragraph, closer lines read better than smaller letters.
+        let closer = (self.is_cjk && b.y2 - b.y < 45.).then_some(1.3);
         let mut expand = 0;
         while scale >= 0.1 {
-            if let Ok((placed, fit)) =
-                self.layout(units, &b, scale, skip, first_line_indent, english)
-            {
+            let mut attempt = self.layout(units, &b, scale, skip, first_line_indent, english);
+            if let (Some(closer), Ok((_, false))) = (closer, &attempt) {
+                attempt = self.layout(units, &b, scale, closer, first_line_indent, english);
+            }
+            if let Ok((placed, fit)) = attempt {
                 if fit {
                     let mut failed = false;
                     let mut out_chars = Vec::new();
