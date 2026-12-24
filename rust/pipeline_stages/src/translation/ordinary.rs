@@ -467,7 +467,17 @@ impl FormulaCheck {
 /// Whether a translation is so short that a part of the text must be missing. In 1500 long
 /// paragraphs from ten papers, the lowest share of a good translation was 0.59.
 fn is_too_short(input: &TranslateInput, output: &str) -> bool {
-    let count = |text: &str| -> (usize, usize) {
+    too_short_by(&[(input, output)], 0.45)
+}
+
+/// The same for the pieces of one paragraph. Words may have moved from one piece to the next,
+/// so the pieces are measured together, and none of them may be almost empty.
+pub fn are_pieces_too_short(pieces: &[(&TranslateInput, &str)]) -> bool {
+    too_short_by(pieces, 0.45) || pieces.iter().any(|piece| too_short_by(&[*piece], 0.2))
+}
+
+fn too_short_by(pieces: &[(&TranslateInput, &str)], lowest_share: f64) -> bool {
+    let count = |input: &TranslateInput, text: &str| -> (usize, usize) {
         let mut text = text.to_owned();
         for placeholder in &input.placeholders {
             match placeholder {
@@ -482,13 +492,20 @@ fn is_too_short(input: &TranslateInput, output: &str) -> bool {
         let others = text.chars().filter(|&c| c.is_alphabetic() && !latin(c));
         (words.count(), others.count())
     };
-    let (words, others) = count(&input.text);
+    let sum = |a: (usize, usize), b: (usize, usize)| (a.0 + b.0, a.1 + b.1);
+    let (words, others) = pieces
+        .iter()
+        .map(|(input, _)| count(input, &input.text))
+        .fold((0, 0), sum);
     // Text in another script, and short text such as a heading, has no usual length.
     if words < 20 || others > words {
         return false;
     }
-    let (kept, translated) = count(output);
-    (kept as f64 + translated as f64 / 1.7) < words as f64 * 0.45
+    let (kept, translated) = pieces
+        .iter()
+        .map(|(input, output)| count(input, output))
+        .fold((0, 0), sum);
+    (kept as f64 + translated as f64 / 1.7) < words as f64 * lowest_share
 }
 
 /// Takes formulas and nested tags out of rich text tags. The parser reads a tag as plain text
@@ -549,6 +566,27 @@ pub fn flatten_rich_text(input: &TranslateInput, output: &str) -> String {
         out = out.replace(&format!("{}{}", tag.left, tag.right), "");
     }
     out
+}
+
+/// Removes style tags that the source does not have. They come from the other piece of a cut
+/// paragraph, and would be printed as text.
+pub fn drop_foreign_tags(source: &str, output: &str) -> String {
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"<style id=['"]?(\d+)['"]?>|</style>"#).expect("literal tag regex")
+    });
+    let mut open = Vec::new();
+    TAG.replace_all(output, |tag: &regex::Captures<'_>| {
+        let keep = match tag.get(1) {
+            Some(id) => {
+                let known = source.contains(&format!("<style id='{}'>", id.as_str()));
+                open.push(known);
+                known
+            }
+            None => open.pop().unwrap_or_else(|| source.contains("</style>")),
+        };
+        if keep { tag[0].to_owned() } else { String::new() }
+    })
+    .into_owned()
 }
 
 /// Compares the formula placeholders of a translation with its source. Spaces and letter case
@@ -1553,6 +1591,15 @@ mod tests {
     }
 
     #[test]
+    fn drops_tags_of_another_piece() {
+        let output = "建立了<style id='6'>O</style>(log<style id='2'>T</style>)";
+        let source = "analysis <style id='2'>T</style> that";
+        assert_eq!(drop_foreign_tags(source, output), "建立了O(log<style id='2'>T</style>)");
+        assert_eq!(drop_foreign_tags("analysis", output), "建立了O(logT)");
+        assert_eq!(drop_foreign_tags(output, output), output);
+    }
+
+    #[test]
     fn sees_that_only_the_punctuation_changed() {
         assert!(same_words("（Mean-768）", "(Mean-768)"));
         assert!(same_words("bicg16、gemver16，{v1}", "bicg16, gemver16, {v1}"));
@@ -1571,6 +1618,11 @@ mod tests {
         assert!(formula_reminder(&input, &check, 1).contains("left out"));
         assert!(check_formulas(&input, "").short);
         assert!(check_formulas(&input, &input.text.clone()).is_ok());
+        // Words that moved to the next piece are not missing, an empty piece is.
+        let (some, rest) = ("我们研究弯曲空间上的遗憾{v1}。", full.repeat(2));
+        assert!(!are_pieces_too_short(&[(&input, some), (&input, &rest)]));
+        assert!(are_pieces_too_short(&[(&input, ""), (&input, &rest)]));
+        assert!(are_pieces_too_short(&[(&input, some), (&input, some)]));
         input.text = "Results of the main trial".into();
         assert!(!check_formulas(&input, "结果").short);
     }

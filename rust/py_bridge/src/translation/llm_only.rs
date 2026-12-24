@@ -20,6 +20,7 @@ use babeldoc_pipeline_stages::{
             build_skipped_translation_outcome, build_translated_outcome,
             classify_passthrough_reason,
         },
+        split_paragraphs,
         token_count::count_tokens,
     },
 };
@@ -415,10 +416,9 @@ pub fn process(
     let cross_page_pairs = plans
         .iter()
         .filter(|plan| plan.kind == stage::GroupKind::CrossPage)
-        .filter_map(|plan| match plan.paragraphs.as_slice() {
-            [left, right] => Some([(left.page, left.index), (right.page, right.index)]),
-            _ => None,
-        })
+        .flat_map(|plan| plan.paragraphs.windows(2))
+        .filter(|pair| pair[0].page != pair[1].page)
+        .map(|pair| [(pair[0].page, pair[0].index), (pair[1].page, pair[1].index)])
         .collect::<Vec<_>>();
     let mut regex = RegexService {
         service: translator.clone(),
@@ -515,6 +515,7 @@ pub fn process(
             title,
             local_title,
             &glossaries,
+            batch.continued,
         );
         let title_context = title_value.cloned();
         let local_title_context = local_title_value.cloned();
@@ -815,6 +816,13 @@ pub fn process(
                     for item in parsed.items {
                         item_outputs.push((item.id, item.output));
                     }
+                    if work.batch.continued {
+                        item_outputs.sort_by_key(|(id, _): &(usize, String)| *id);
+                        for cut in 1..item_outputs.len() {
+                            let (before, after) = item_outputs.split_at_mut(cut);
+                            split_paragraphs::tidy_cut(&mut before[cut - 1].1, &mut after[0].1);
+                        }
+                    }
                     let llm_error = request_error.or(parsed.error);
                     let fallback_errors = parsed.fallback_errors;
                     let fallback_indices = if llm_error.is_some() {
@@ -822,6 +830,22 @@ pub fn process(
                     } else {
                         parsed.fallback_indices
                     };
+                    // When a piece of a cut paragraph is missing, its text may stand in the piece
+                    // before, so then all the pieces are translated again on their own.
+                    let pieces_too_short = work.batch.continued.then(|| {
+                        let pieces = work
+                            .jobs
+                            .iter()
+                            .filter_map(|job| job.input.as_ref())
+                            .filter(|input| input.text.chars().count() >= min_length)
+                            .enumerate()
+                            .map(|(position, input)| {
+                                let output = item_outputs.iter().find(|(id, _)| *id == position);
+                                (input, output.map_or("", |(_, text)| text.as_str()))
+                            })
+                            .collect::<Vec<_>>();
+                        ordinary_stage::are_pieces_too_short(&pieces)
+                    });
                     let mut input_position = 0usize;
                     for (tracker_index, id) in work.batch.paragraphs.iter().enumerate() {
                         let Some(job) = work
@@ -922,7 +946,11 @@ pub fn process(
                         // A paragraph that lost a formula or other text is translated again on its own.
                         let formula_check = matching_outputs
                             .iter()
-                            .map(|text| ordinary_stage::check_formulas(&input, text))
+                            .map(|text| {
+                                let mut check = ordinary_stage::check_formulas(&input, text);
+                                check.short = pieces_too_short.unwrap_or(check.short);
+                                check
+                            })
                             .find(|check| !check.is_ok())
                             .filter(|_| {
                                 job.fallback_input
@@ -986,6 +1014,16 @@ pub fn process(
                                 work.title_context.as_ref(),
                                 work.local_title_context.as_ref(),
                             );
+                            let neighbor = |position: Option<usize>| {
+                                position
+                                    .filter(|_| work.batch.continued)
+                                    .and_then(|position| inputs.get(position))
+                                    .map(String::as_str)
+                            };
+                            let neighbors = split_paragraphs::neighbors_hint(
+                                neighbor(pos.checked_sub(1)),
+                                neighbor(Some(pos + 1)),
+                            );
                             let context = ordinary_stage::context_block(
                                 fallback_title.map(|(id, t)| (id.as_str(), t.as_str())),
                                 fallback_local.map(|(id, t)| (id.as_str(), t.as_str())),
@@ -999,7 +1037,7 @@ pub fn process(
                                         &roles,
                                         &lang,
                                         &glossary,
-                                        &format!("{context}{reminder}"),
+                                        &format!("{context}{neighbors}{reminder}"),
                                         &text,
                                     )
                                 }

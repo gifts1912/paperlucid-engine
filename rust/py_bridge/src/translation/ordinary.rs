@@ -670,7 +670,8 @@ pub(crate) fn parse_and_build_llm_output(
     regex_service: &Bound<'_, PyAny>,
     hallucination_ids: &[u64],
 ) -> PyResult<BuiltParagraphOutput> {
-    let text = stage::normalize_response_punctuation(output);
+    let output = stage::drop_foreign_tags(&input.text, output);
+    let text = stage::normalize_response_punctuation(&output);
     let mut regex = RegexService {
         service: regex_service.clone(),
     };

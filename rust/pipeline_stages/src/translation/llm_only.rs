@@ -19,6 +19,11 @@ pub const STAGE_NAME: &str = "Translate Paragraphs";
 
 const PROMPT_TEMPLATE: &str = "$role_block\n\n## Structure Rules\n1. Keep **the same number of paragraphs as the input**.\n2. Input paragraphs may be **sliced pieces of the same original paragraph**.  \n   → You MUST treat each input paragraph **as an independent, fixed unit**.  \n   → Do NOT merge paragraphs, split paragraphs, or move content between paragraphs.\n3. Inside each paragraph, you may adjust word order for fluency, but:\n   - Do NOT change the meaning.\n   - Do NOT move placeholders, tags, or code outside their paragraph.\n4. Translate ALL human-readable content into $lang_out.\n\n## Do NOT Modify\n- Tags (e.g., <style>, <b>, <code>): keep them exactly the same.  \n  *Translate tag-internal text except code blocks (<code>…</code>)*.\n- Placeholders: `{v1}`, `{name}`, `%s`, `%d`, `[[...]]`, `%%...%%` — keep exactly unchanged.\n- JSON keys or structure.\n\n$glossary_usage_rules_block\n## Output Format\nReturn a JSON array of the same length.  \nFor each item:\n- Keep the same \"id\" and remove other fields like \"input\" and \"layout_label\".\n- Add \"output\" with the translated text only.\n- No extra text, no ```json blocks.\n\n## Style\n- Produce fluent, professional $lang_out.\n- Preserve punctuation unless needed for target language fluency.\n\n### Example\nInput:\n[\n    {\n    \"id\": 0,\n    \"input\": \"{v1}<style id='2'>hello</style>, world!\",\n    \"layout_label\": \"text\"\n    }\n]\nOutput:\n[\n    {\n    \"id\": 0,\n    \"output\": \"{v1}<style id='2'>你好</style>，世界！\"\n    }\n]\n\n$contextual_hints_block\n\n$glossary_tables_block\n\n## Here is the input:\n\n$json_input_str";
 
+const SEPARATE_PARAGRAPHS_RULE: &str = "2. Input paragraphs may be **sliced pieces of the same original paragraph**.  \n   → You MUST treat each input paragraph **as an independent, fixed unit**.  \n   → Do NOT merge paragraphs, split paragraphs, or move content between paragraphs.\n";
+
+/// Used when a column or page break cut a paragraph, so the pieces are read one after the other.
+const CONTINUED_PARAGRAPHS_RULE: &str = "2. The input paragraphs are **consecutive pieces of ONE original paragraph**. A column or page break cut it in the middle of a sentence, so each piece goes on in the next one.\n   → First work out the translation of the whole sentence that runs across the cut, in the natural word order of $lang_out. Then cut this translation in two, so that the outputs read one after the other are one fluent text.\n   → Next to the cut, words may move from one piece to the other when the word order needs it. Everything else stays in its own piece.\n   → Do NOT repeat, drop or add words at the cut, and do NOT end a piece with a full stop when its sentence goes on.\n   → If two pieces clearly do not belong together, translate each of them on its own.\n";
+
 pub fn render_batch_prompt(
     role_block: &str,
     lang_out: &str,
@@ -27,6 +32,7 @@ pub fn render_batch_prompt(
     title: Option<(&str, &str)>,
     local_title: Option<(&str, &str)>,
     glossaries: &[super::glossary::Glossary],
+    continued: bool,
 ) -> String {
     let mut contextual_lines = Vec::new();
     if let Some((_, text)) = title {
@@ -85,7 +91,12 @@ pub fn render_batch_prompt(
     values.insert("contextual_hints_block", contextual_hints_block.as_str());
     values.insert("glossary_tables_block", glossary_tables_block.as_str());
     values.insert("json_input_str", json_input);
-    super::python_semantics::template_substitute(PROMPT_TEMPLATE, &values)
+    let template = if continued {
+        PROMPT_TEMPLATE.replacen(SEPARATE_PARAGRAPHS_RULE, CONTINUED_PARAGRAPHS_RULE, 1)
+    } else {
+        PROMPT_TEMPLATE.to_owned()
+    };
+    super::python_semantics::template_substitute(&template, &values)
         .unwrap_or_else(|_| String::new())
 }
 
@@ -121,6 +132,8 @@ pub struct BatchPlan {
     pub id: usize,
     pub paragraphs: Vec<ParagraphId>,
     pub token_count: usize,
+    /// The paragraphs are pieces of one paragraph that a column or page break cut.
+    pub continued: bool,
 }
 
 pub fn is_body(label: Option<&str>) -> bool {
@@ -198,6 +211,35 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
     let mut translated = std::collections::HashSet::<ParagraphId>::new();
     let mut batches = Vec::new();
     let mut next_id = 1usize;
+    let body = pages
+        .iter()
+        .enumerate()
+        .map(|(page, values)| {
+            (0..values.len())
+                .filter(|&index| eligible(&values[index], min_text_length, true))
+                .map(|index| ParagraphId { page, index })
+                .collect()
+        })
+        .collect::<Vec<Vec<_>>>();
+    for paragraphs in super::split_paragraphs::find(pages, &body) {
+        let text = |id: &ParagraphId| pages[id.page][id.index].unicode.as_deref();
+        translated.extend(&paragraphs);
+        batches.push(BatchPlan {
+            kind: if paragraphs.iter().all(|id| id.page == paragraphs[0].page) {
+                GroupKind::CrossColumn
+            } else {
+                GroupKind::CrossPage
+            },
+            id: next_id,
+            token_count: paragraphs
+                .iter()
+                .map(|id| count_tokens(text(id).unwrap_or_default()))
+                .sum(),
+            paragraphs,
+            continued: true,
+        });
+        next_id += 1;
+    }
     for page in 0..pages.len().saturating_sub(1) {
         let left = pages[page]
             .iter()
@@ -233,6 +275,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 id: next_id,
                 paragraphs: vec![left, right],
                 token_count,
+                continued: false,
             });
             next_id += 1;
         }
@@ -273,6 +316,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 id: next_id,
                 paragraphs: vec![first, second],
                 token_count,
+                continued: false,
             });
             next_id += 1;
         }
@@ -312,6 +356,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                     id: next_id,
                     paragraphs: std::mem::take(&mut group),
                     token_count: tokens,
+                    continued: false,
                 });
                 next_id += 1;
                 tokens = 0;
@@ -323,6 +368,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 id: next_id,
                 paragraphs: group,
                 token_count: tokens,
+                continued: false,
             });
             next_id += 1;
         }
