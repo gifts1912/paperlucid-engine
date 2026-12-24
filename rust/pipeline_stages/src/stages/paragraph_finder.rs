@@ -208,7 +208,7 @@ impl WorkingParagraph {
         if self.direct_chars.is_empty() {
             return Ok(());
         }
-        let cs = std::mem::take(&mut self.direct_chars);
+        let mut cs = std::mem::take(&mut self.direct_chars);
         let mut bounds = cs
             .iter()
             .map(|c| {
@@ -216,24 +216,19 @@ impl WorkingParagraph {
                 Ok((b.y, b.y2))
             })
             .collect::<Result<Vec<_>, StageError>>()?;
-        // The hat of a letter floats above the line. It belongs to the line of its letter.
+        // The hat of a letter floats above the line. It belongs beside its letter, although
+        // the file may draw it several glyphs away.
         for i in 0..cs.len() {
-            if combining_accent(&glyph_text(&cs[i])).is_none() {
+            let Some(letter) = letter_under_hat(&cs, &bounds, i) else {
                 continue;
-            }
-            let a = cs[i].bounding_box();
-            let middle = (a.x + a.x2) / 2.;
-            let over = |j: usize| {
-                let b = cs[j].bounding_box();
-                middle > b.x - 1.
-                    && middle < b.x2 + 1.
-                    && (a.y - b.y).abs() < 1.5 * (b.y2 - b.y)
-                    && !glyph_text(&cs[j]).trim().is_empty()
             };
-            if i + 1 < cs.len() && over(i + 1) {
-                bounds[i] = bounds[i + 1];
-            } else if i > 0 && over(i - 1) {
-                bounds[i] = bounds[i - 1];
+            bounds[i] = bounds[letter];
+            let to = if letter > i { letter - 1 } else { letter };
+            if i.abs_diff(letter) > 1 {
+                let c = cs.remove(i);
+                cs.insert(to, c);
+                let b = bounds.remove(i);
+                bounds.insert(to, b);
             }
         }
         let min = bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
@@ -892,6 +887,50 @@ fn process_page(
 }
 
 type PlacedCharacter = (ParagraphFinderCharacter, Option<Layout>);
+
+/// The letter below glyph `i`, if that glyph is an accent.
+fn letter_under_hat(
+    cs: &[ParagraphFinderCharacter],
+    bounds: &[(f64, f64)],
+    i: usize,
+) -> Option<usize> {
+    let a = cs[i].bounding_box();
+    // The wide hats of the TeX extension font have no text, but they are flat.
+    let flat = !is_decoded(&cs[i]) && bounds[i].1 - bounds[i].0 < 0.3 * (a.y2 - a.y);
+    if !flat && combining_accent(&glyph_text(&cs[i])).is_none() {
+        return None;
+    }
+    let over = |j: usize| {
+        let b = cs[j].bounding_box();
+        // A wide hat starts above its letter and may reach over the indices.
+        let at = if flat {
+            a.x + 0.25 * (b.x2 - b.x)
+        } else {
+            (a.x + a.x2) / 2.
+        };
+        at > b.x - 1.
+            && at < b.x2 + 1.
+            && (a.y - b.y).abs() < 1.5 * (b.y2 - b.y)
+            && is_decoded(&cs[j])
+            && !glyph_text(&cs[j]).trim().is_empty()
+            && combining_accent(&glyph_text(&cs[j])).is_none()
+    };
+    (1..=16).find_map(|d| {
+        [i.checked_add(d), i.checked_sub(d)]
+            .into_iter()
+            .flatten()
+            .find(|&j| j < cs.len() && over(j))
+    })
+}
+
+fn is_decoded(c: &ParagraphFinderCharacter) -> bool {
+    match c.payload() {
+        ParagraphFinderCharacterPayload::SourceGlyph { decode, .. } => {
+            matches!(decode, UnicodeDecodeStatus::Decoded { .. })
+        }
+        _ => true,
+    }
+}
 
 fn glyph_text(c: &ParagraphFinderCharacter) -> String {
     c.char_unicode_cow()

@@ -18,3 +18,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | 2026-12-23 | Dropped scikit-learn, scikit-image and scipy; the two functions that were used are now in the program and give the same results. 去掉 scikit-learn、scikit-image、scipy，用到的两个函数改为自带实现，结果一致。 |
 | 2026-12-23 | Simplified Chinese output loads only its own and the Latin fonts; characters that they lack come from the fallback font. 简体中文只加载简中和西文字体，缺的字由备用字体补。 |
 | 2026-12-23 | Added `babeldoc/tools/job.py`, which translates one PDF as a child process and reports progress as lines of JSON. 新增 `babeldoc/tools/job.py`：以子进程翻译一篇 PDF，逐行输出 JSON 进度。 |
+| 2026-12-23 | Wide hats and other accents stay beside their letter, also when the file draws them several glyphs away. 宽尖帽等重音跟着所属字母走，即使文件里两者隔了几个字。 |
