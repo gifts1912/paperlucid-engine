@@ -128,6 +128,24 @@ pub fn find(pages: &[Vec<ParagraphFacts>], body: &[Vec<ParagraphId>]) -> Vec<Vec
     chains
 }
 
+/// Drops the end of a word that the break cut, as in "prop-" and "erties", when the translator
+/// copied it to the start of `output`. `before` and `next` are the original pieces.
+pub fn drop_cut_word(before: &str, next: &str, output: &mut String) {
+    let next = next.trim_start();
+    let end = next
+        .find(|c: char| !c.is_ascii_lowercase())
+        .unwrap_or(next.len());
+    let cut = before.trim_end().ends_with(['-', '\u{2010}', '\u{ad}']);
+    if !cut || end == 0 {
+        return;
+    }
+    if let Some(rest) = output.trim_start().strip_prefix(&next[..end]) {
+        if !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-') {
+            *output = rest.trim_start().to_owned();
+        }
+    }
+}
+
 /// Punctuation that ends a phrase belongs to the piece before the cut.
 pub fn tidy_cut(before: &mut String, after: &mut String) {
     const ENDS: &[char] = &[
@@ -222,6 +240,24 @@ mod tests {
             Some("<style id='1'>next {v1}</style>"),
         );
         assert!(hint.contains(&format!("\"{}\"", "é".repeat(200))) && hint.contains("\"next …\""));
+    }
+
+    #[test]
+    fn drops_the_rest_of_a_cut_word() {
+        let drop = |before: &str, next: &str, output: &str| {
+            let mut output = output.to_owned();
+            drop_cut_word(before, next, &mut output);
+            output
+        };
+        let next = "erties. Specifically, let c be a copula";
+        assert_eq!(
+            drop("dependence prop-", next, "erties。具体而言"),
+            "。具体而言"
+        );
+        assert_eq!(drop("dependence prop-", next, "。具体而言"), "。具体而言");
+        // A word that the translation keeps on purpose
+        assert_eq!(drop("we call", "softmax twice", "softmax两次"), "softmax两次");
+        assert_eq!(drop("pre-", "train it", "trained模型"), "trained模型");
     }
 
     #[test]

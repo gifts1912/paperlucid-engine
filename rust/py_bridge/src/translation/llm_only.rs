@@ -861,6 +861,11 @@ pub fn process(
                         item_outputs.sort_by_key(|(id, _): &(usize, String)| *id);
                         for cut in 1..item_outputs.len() {
                             let (before, after) = item_outputs.split_at_mut(cut);
+                            if let (Some(b), Some(n)) =
+                                (inputs.get(before[cut - 1].0), inputs.get(after[0].0))
+                            {
+                                split_paragraphs::drop_cut_word(b, n, &mut after[0].1);
+                            }
                             split_paragraphs::tidy_cut(&mut before[cut - 1].1, &mut after[0].1);
                         }
                     }
