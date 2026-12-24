@@ -42,8 +42,22 @@ def _take_over_stdout():
     return send
 
 
-def _stop_with_the_caller() -> None:
-    while sys.stdin.buffer.read(4096):
+def _take_over_stdin() -> int:
+    """Move the pipe away from the standard input and return its new number.
+
+    On Windows a thread that waits for a pipe blocks every other use of it, and each
+    library that is loaded asks for the type of the standard input. With the pipe left
+    in place the job would hang while it starts.
+    """
+    pipe = os.dup(0)
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    return pipe
+
+
+def _stop_with_the_caller(pipe: int) -> None:
+    while os.read(pipe, 4096):
         pass
     for child in mp.active_children():
         child.kill()
@@ -126,7 +140,9 @@ def main() -> int:
         request = json.loads(sys.stdin.buffer.readline())
         for name in ("output_dir", "work_dir"):
             os.makedirs(request[name], exist_ok=True)
-        threading.Thread(target=_stop_with_the_caller, daemon=True).start()
+        threading.Thread(
+            target=_stop_with_the_caller, args=(_take_over_stdin(),), daemon=True
+        ).start()
         _translate(request, send)
         return 0
     except Exception as error:
