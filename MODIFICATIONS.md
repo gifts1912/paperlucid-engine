@@ -22,3 +22,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | 2026-12-23 | A translation that lost a formula is requested again, up to three times, and then the paragraph keeps its original text; formulas that the model moved into a style tag are taken out again instead of disappearing. 译文丢了公式时自动重译，最多三次，仍然丢失就保留这一段的原文；被模型挪进样式标签里的公式会取出来，不再消失。 |
 | 2026-12-23 | Reference lists stay as printed and are not sent to the model; their heading and the sections after them are still translated. 参考文献按原样保留，不发给模型；标题和后面的章节照常翻译。 |
 | 2026-12-23 | Numbered and bulleted lists are split into their items; short Chinese paragraphs that do not fit use closer lines before smaller letters. 编号和项目符号列表按条分开；短段落放不下时，先收紧行距，再缩小字号。 |
+| 2026-12-23 | Translated text is drawn above the filled backgrounds that belong to its paragraph; Word draws them between the letters, and they used to hide part of the translation. 译文画在本段的底色块之上；Word 会在写字中途画这些底块，以前会盖住一部分译文。 |

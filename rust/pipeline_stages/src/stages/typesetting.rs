@@ -6,7 +6,8 @@ use crate::{StageContext, StageError};
 use babeldoc_font_core::{FontFace, FontMapper, SourceFontStyle};
 use babeldoc_ir::{
     AddDebugInformationIrDocument, AddDebugInformationParagraph,
-    AddDebugInformationParagraphContent, BoundingBox, CharacterStyle, DebugRectangleGeometry,
+    AddDebugInformationParagraphContent, BoundingBox, CharacterStyle, CurveKind,
+    DebugRectangleGeometry,
     FontPool, FormulaPool, GraphicOp, GraphicState, GraphicStateId, ParagraphId, ParagraphOrigin,
     ParagraphTranslationOutcome, ParagraphTypesettingOutcome, RenderOrder, RenderScope, StyleId,
     StylePool, StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload,
@@ -958,6 +959,104 @@ fn relocate_form(
     }
 }
 
+fn is_filled(kind: &CurveKind) -> bool {
+    match kind {
+        CurveKind::Path {
+            fill_background, ..
+        } => *fill_background,
+        CurveKind::Shading { .. } => true,
+    }
+}
+
+fn holds_center(outer: &BoundingBox, inner: &BoundingBox) -> bool {
+    let (x, y) = ((inner.x + inner.x2) / 2., (inner.y + inner.y2) / 2.);
+    outer.x.min(outer.x2) < x
+        && x < outer.x.max(outer.x2)
+        && outer.y.min(outer.y2) < y
+        && y < outer.y.max(outer.y2)
+}
+
+/// Place and position in the drawing order of the letters that the paragraph had.
+fn source_letters(content: &[AddDebugInformationParagraphContent]) -> Vec<(i64, BoundingBox)> {
+    let mut out = Vec::new();
+    for comp in content {
+        if let AddDebugInformationParagraphContent::StyledSourceText { value } = comp {
+            for ch in value.characters() {
+                if let RenderOrder::Original { order, .. } = ch.render_order() {
+                    out.push((*order, *ch.bounding_box()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A translation is drawn at the place of the first letter of its paragraph. Word draws the
+/// white background of a phrase in the middle of a paragraph, after the letters before it, so
+/// that background would hide the translation. Returns the position that follows every such
+/// filled shape. A shape that already hid letters of the original stays above.
+fn order_above_backgrounds(
+    order: i64,
+    letters: &[BoundingBox],
+    sources: &[(i64, BoundingBox)],
+    shapes: impl Iterator<Item = (i64, BoundingBox)>,
+) -> i64 {
+    shapes
+        .filter(|(at, shape)| {
+            *at >= order
+                && letters.iter().any(|letter| holds_center(shape, letter))
+                && !sources
+                    .iter()
+                    .any(|(drawn, letter)| drawn < at && holds_center(shape, letter))
+        })
+        .map(|(at, _)| at + 1)
+        .fold(order, i64::max)
+}
+
+/// Fraction bars and the like of a paragraph's formulas follow its letters upwards.
+fn raise_formula_graphics(
+    page: &mut TypesettingIrPage,
+    curves_before: usize,
+    forms_before: usize,
+    above: i64,
+) {
+    let is_below =
+        |at: &RenderOrder| matches!(at, RenderOrder::Original { order, .. } if *order < above);
+    let raised = RenderOrder::Original {
+        order: above,
+        sub: 0,
+    };
+    for c in &mut page.curves_mut()[curves_before..] {
+        if is_below(c.render_order()) {
+            *c = TypesettingCurve::new(
+                *c.bounding_box(),
+                *c.graphic_state(),
+                *c.clip(),
+                c.scope().clone(),
+                raised.clone(),
+                *c.ctm(),
+                *c.relocation_transform(),
+                c.kind().clone(),
+            );
+        }
+    }
+    for f in &mut page.forms_mut()[forms_before..] {
+        if is_below(f.render_order()) {
+            *f = TypesettingFormInstance::new(
+                *f.bounding_box(),
+                *f.graphic_state(),
+                *f.clip(),
+                f.text_clip().clone(),
+                *f.matrix(),
+                f.payload().clone(),
+                f.scope().clone(),
+                raised.clone(),
+                *f.relocation_transform(),
+            );
+        }
+    }
+}
+
 fn into_typesetting_curve(c: LocalCurve) -> TypesettingCurve {
     let s = c.source;
     TypesettingCurve::new(
@@ -1570,6 +1669,7 @@ impl Typesetting {
 
         let mut expanded_box = false;
         let mut ever_failed_render = false;
+        let (curves_before, forms_before) = (page.curves().len(), page.forms().len());
         let (scale, rendered_chars, fitted) = self.optimal_on_box(
             page,
             index,
@@ -1610,6 +1710,34 @@ impl Typesetting {
                     }
                 }
             } else if let Some(order) = render_order {
+                let boxes = comps
+                    .iter()
+                    .filter_map(|comp| match comp {
+                        TypesettingParagraphContent::RenderedCharacter { value } => {
+                            Some(*value.bounding_box())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let sources = source_letters(&prepared.fallback_source_content);
+                let above = order_above_backgrounds(
+                    order,
+                    &boxes,
+                    &sources,
+                    page.curves()[..curves_before]
+                        .iter()
+                        .filter(|curve| is_filled(curve.kind()))
+                        .filter_map(|curve| match curve.render_order() {
+                            RenderOrder::Original { order, .. } => {
+                                Some((*order, *curve.bounding_box()))
+                            }
+                            RenderOrder::OcrForeground { .. } => None,
+                        }),
+                );
+                if above > order {
+                    raise_formula_graphics(page, curves_before, forms_before, above);
+                }
+                let order = above;
                 let mut sub = 1;
                 for comp in &mut comps {
                     if let TypesettingParagraphContent::RenderedCharacter { value } = comp {
@@ -2313,3 +2441,30 @@ fn mode(values: &[f64]) -> Result<f64, StageError> {
     Ok(counts.into_iter().find(|e| e.1 == max).unwrap().0)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: f64, x2: f64) -> BoundingBox {
+        BoundingBox {
+            x,
+            y: 0.,
+            x2,
+            y2: 10.,
+        }
+    }
+
+    #[test]
+    fn draws_translations_above_backgrounds() {
+        let letters = [at(0., 10.), at(10., 20.), at(20., 30.)];
+        // The background of the second letter comes after the first letter.
+        let sources = [(1, at(0., 10.)), (3, at(10., 20.))];
+        let shape = |order, x, x2| [(order, at(x, x2))].into_iter();
+        assert_eq!(order_above_backgrounds(1, &letters, &sources, shape(2, 9., 21.)), 3);
+        // Before the paragraph, or beside it.
+        assert_eq!(order_above_backgrounds(1, &letters, &sources, shape(0, 9., 21.)), 1);
+        assert_eq!(order_above_backgrounds(1, &letters, &sources, shape(2, 40., 50.)), 1);
+        // It hid a letter of the original as well.
+        assert_eq!(order_above_backgrounds(1, &letters, &sources, shape(9, 9., 21.)), 1);
+    }
+}
