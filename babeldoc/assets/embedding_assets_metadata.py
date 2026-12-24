@@ -1405,6 +1405,11 @@ def __add_fallback_to_font_family():
             added_font.add(font)
 
         for lang2, family2 in ALL_FONT_FAMILY.items():
+            # Simplified Chinese needs only its own and the Latin fonts. The fallback font
+            # has the traditional, Japanese and Korean characters, so the others, 130 MB,
+            # do not have to be installed.
+            if lang1 == "CN" and lang2 != "EN":
+                continue
             if lang1 != lang2:
                 for type_ in family1:
                     for font in family2[type_]:

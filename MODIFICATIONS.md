@@ -16,3 +16,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | 2026-12-23 | Inline formulas are kept in one piece: variables, brackets, function names and accents join the symbols beside them, letters taken by a neighbouring box return to their line, and wide symbols get their full width. 行内公式保持完整：变量、括号、函数名、重音并入相邻的符号；被旁边框抢走的字母归回原行；宽符号按完整宽度排版。 |
 | 2026-12-23 | Program listings and algorithms stay as printed instead of being joined into one paragraph and translated. 代码和算法块按原样保留，不再并成一段去翻译。 |
 | 2026-12-23 | Dropped scikit-learn, scikit-image and scipy; the two functions that were used are now in the program and give the same results. 去掉 scikit-learn、scikit-image、scipy，用到的两个函数改为自带实现，结果一致。 |
+| 2026-12-23 | Simplified Chinese output loads only its own and the Latin fonts; characters that they lack come from the fallback font. 简体中文只加载简中和西文字体，缺的字由备用字体补。 |
