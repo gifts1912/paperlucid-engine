@@ -70,6 +70,20 @@ pub(super) enum Buffered {
         fill: bool,
         evenodd: bool,
     },
+    // Text at any other angle keeps its place and look, but is not read as text.
+    TurnedGlyph {
+        bbox: [f64; 4],
+        font: String,
+        font_size: f64,
+        text_matrix: Matrix,
+        cid: u32,
+        ctm: Matrix,
+        xid: i64,
+        order: i64,
+        snap: Snapshot,
+        clip_id: Option<ir::ClipId>,
+        render_mode: ir::SourceRenderMode,
+    },
     Shading {
         name: String,
         ctm: Matrix,
@@ -590,6 +604,7 @@ impl Parser {
         fonts: &mut ScopeFonts,
         xid: i64,
         snap: &Snapshot,
+        clip: Option<&std::rc::Rc<PendingClipNode>>,
         buffer: &mut Vec<Buffered>,
     ) -> Result<()> {
         let Some(f) = self.find_font(st, fonts).cloned() else {
@@ -633,7 +648,7 @@ impl Parser {
                         ir::known_wrong!(
                             id = "H13",
                             stage = "Parser",
-                            summary = "Drops render mode 7 characters completely and filters out visual_roundtrip mode 3 or non-0/90-deg rotated characters while consuming render_order",
+                            summary = "Drops render mode 7 characters completely and filters out visual_roundtrip mode 3 characters while consuming render_order",
                             stage2_note = "Model SourceRenderMode explicitly in CharacterPayload instead of dropping glyphs at parse time",
                         );
                         if st.mode != 7 {
@@ -671,12 +686,35 @@ impl Parser {
                                     .unwrap_or(1.);
                             let rotation = m[1].atan2(m[0]).to_degrees();
                             let order = self.order(); // Even filtered chars consume render order.
-                            if (!self
-                                .config
-                                .visual_roundtrip_mode
-                                || st.mode != 3)
-                                && ((-0.1..=0.1).contains(&rotation)
-                                    || (89.9..=90.1).contains(&rotation))
+                            let turned = !(-0.1..=0.1).contains(&rotation)
+                                && !(89.9..=90.1).contains(&rotation);
+                            if turned && render_mode != ir::SourceRenderMode::Invisible {
+                                let corners = [ll, [ur[0], ll[1]], ur, [ll[0], ur[1]]];
+                                let mut text_matrix =
+                                    translate(st.tm, [pos[0], pos[1] + st.rise]);
+                                text_matrix[0] *= scale;
+                                text_matrix[1] *= scale;
+                                buffer.push(Buffered::TurnedGlyph {
+                                    bbox: bounds(corners.into_iter().map(|p| pt(m, p))),
+                                    font: if f.name == "UNKNOW" {
+                                        f.name.clone()
+                                    } else {
+                                        tokens::canonical_name(
+                                            st.font.as_deref().unwrap_or(&f.name),
+                                        )
+                                    },
+                                    font_size: st.size,
+                                    text_matrix,
+                                    cid,
+                                    ctm: st.ctm,
+                                    xid,
+                                    order,
+                                    snap: *snap,
+                                    clip_id: self.materialize_clip(clip),
+                                    render_mode,
+                                });
+                            } else if !turned
+                                && (!self.config.visual_roundtrip_mode || st.mode != 3)
                             {
                                 let clipped = if st.has_clip {
                                     match st.clip_bbox {
@@ -904,6 +942,41 @@ impl Parser {
                             primitive_rect,
                             segments: path,
                             render_in_normal_mode: true,
+                        },
+                    ));
+                }
+                Buffered::TurnedGlyph {
+                    bbox,
+                    font,
+                    font_size,
+                    text_matrix,
+                    cid,
+                    ctm,
+                    xid,
+                    order,
+                    snap,
+                    clip_id,
+                    render_mode,
+                } => {
+                    if font_size == 0. || !bbox.iter().chain(&text_matrix).all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    self.charge_clip_output(clip_id, expansion, None)?;
+                    let gs = self.graphic(&snap, Some(ctm));
+                    let curve_ctm = self.curve_ctm(ctm);
+                    self.curves.push(ir::ParserCurve::new(
+                        to_bbox(bbox),
+                        gs,
+                        clip_id,
+                        to_render_scope(xid),
+                        ir::RenderOrder::Original { order, sub: 0 },
+                        curve_ctm,
+                        ir::CurveKind::TurnedGlyph {
+                            font_key: font,
+                            font_size,
+                            text_matrix: to_pdf_matrix(text_matrix),
+                            cid: cid as i64,
+                            render_mode,
                         },
                     ));
                 }

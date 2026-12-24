@@ -204,6 +204,15 @@ pub enum CurveKind {
         render_in_normal_mode: bool,
     },
     Shading { name: String },
+    /// One character of text that is neither horizontal nor turned by 90 degrees, such as a
+    /// slanted axis label. It is not translated and is drawn with its own font and matrix.
+    TurnedGlyph {
+        font_key: String,
+        font_size: f64,
+        text_matrix: PdfMatrix,
+        cid: i64,
+        render_mode: SourceRenderMode,
+    },
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum FormPayload {

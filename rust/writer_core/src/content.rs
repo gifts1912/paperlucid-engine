@@ -1807,14 +1807,18 @@ fn units<'a>(page: RenderPage<'a>, o: &BuildOptions) -> Vec<Ordered<'a>> {
             unit: Unit::Rectangle(r),
         });
     }
-    if !o.skip_curve_render {
+    if !o.skip_curve_render || !o.skip_char {
         for (i, c) in page.curves.into_iter().enumerate() {
+            let is_text = matches!(c.kind, CurveKind::TurnedGlyph { .. });
+            if if is_text { o.skip_char } else { o.skip_curve_render } {
+                continue;
+            }
             let draw = match c.kind {
                 CurveKind::Path {
                     render_in_normal_mode,
                     ..
                 } => *render_in_normal_mode || o.debug,
-                CurveKind::Shading { .. } => true,
+                CurveKind::Shading { .. } | CurveKind::TurnedGlyph { .. } => true,
             };
             if draw {
                 let (order, _) = unpack_render_order(&c.render_order);
@@ -2370,7 +2374,25 @@ fn build_page_output_inner<'a>(
             Unit::Rectangle(r) => render_rectangle(pools, &mut gs_cache, &r, emitter, false)?,
             Unit::Curve(c) => {
                 let form_inv_ctm = caller_xobj_id.and_then(|id| fold_inv_ctms.get(&id).copied());
-                render_curve(pools, &mut gs_cache, &c, emitter, form_inv_ctm)?;
+                let code_width = match c.kind {
+                    CurveKind::TurnedGlyph { font_key, .. } => {
+                        let width = code_width(
+                            Some(font_key),
+                            &u.scope,
+                            &page_fonts,
+                            &scoped,
+                            &all_encoding,
+                            o,
+                            false,
+                        )?;
+                        if width.is_none() {
+                            continue;
+                        }
+                        width
+                    }
+                    _ => None,
+                };
+                render_curve(pools, &mut gs_cache, &c, emitter, form_inv_ctm, code_width)?;
             }
         }
     }
@@ -2408,6 +2430,54 @@ fn build_page_output_inner<'a>(
         used_shadings: main.res.shadings,
         do_sites: main.do_sites,
     })
+}
+
+/// How many hexadecimal digits a character code of the font has. `None` when the font is not
+/// there to draw with.
+#[allow(clippy::too_many_arguments)]
+fn code_width(
+    font_id: Option<&str>,
+    scope: &RenderScope,
+    page: &Fonts,
+    scoped: &HashMap<XobjId, (Fonts, HashMap<String, i64>)>,
+    all: &HashMap<String, i64>,
+    o: &BuildOptions,
+    debug: bool,
+) -> Result<Option<usize>> {
+    if o.check_font_exists || debug {
+        let available = required(o.available.as_ref(), "available font names")?;
+        let names = match scope {
+            RenderScope::PageMainStream => &available.page,
+            RenderScope::FormXobject { xobj_id } => {
+                available.forms.get(xobj_id).unwrap_or(&available.page)
+            }
+        };
+        if !font_id.is_some_and(|f| names.contains(f)) {
+            return Ok(None);
+        }
+    }
+    let encoding = if debug {
+        font_id.and_then(|k| page.get(k)).map(|f| f.encoding)
+    } else {
+        let scoped_enc = match scope {
+            RenderScope::FormXobject { xobj_id } => scoped
+                .get(xobj_id)
+                .map(|(_, e)| font_id.and_then(|k| e.get(k).copied())),
+            RenderScope::PageMainStream => None,
+        };
+        scoped_enc
+            .unwrap_or_else(|| font_id.and_then(|k| page.get(k)).map(|f| f.encoding))
+            .or_else(|| font_id.and_then(|k| all.get(k).copied()))
+    };
+    let Some(encoding) = encoding else {
+        if debug {
+            return Err(WriterError::Invalid("missing debug encoding length".into()));
+        }
+        return Ok(None);
+    };
+    usize::try_from((encoding * 2).max(0))
+        .map(Some)
+        .map_err(|_| WriterError::Invalid("encoding width".into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2449,42 +2519,11 @@ fn render_character(
         .ok_or_else(|| WriterError::Invalid(format!("missing StyleId({})", c.style.0)))?;
     let font_id = style.font_key.as_deref();
     let mut size = required(style.font_size, "font_size")?;
-    if o.check_font_exists || debug {
-        let available = required(o.available.as_ref(), "available font names")?;
-        let names = match scope {
-            RenderScope::PageMainStream => &available.page,
-            RenderScope::FormXobject { xobj_id } => {
-                available.forms.get(xobj_id).unwrap_or(&available.page)
-            }
-        };
-        if !font_id.is_some_and(|f| names.contains(f)) {
-            emitter.flush_pending_tj();
-            return Ok(());
-        }
-    }
-    let encoding = if debug {
-        font_id.and_then(|k| page.get(k)).map(|f| f.encoding)
-    } else {
-        let scoped_enc = match scope {
-            RenderScope::FormXobject { xobj_id } => scoped
-                .get(xobj_id)
-                .map(|(_, e)| font_id.and_then(|k| e.get(k).copied())),
-            RenderScope::PageMainStream => None,
-        };
-        scoped_enc
-            .unwrap_or_else(|| font_id.and_then(|k| page.get(k)).map(|f| f.encoding))
-            .or_else(|| font_id.and_then(|k| all.get(k).copied()))
-    };
     // Validate encoding and width before emitting any PDF text operators (`H50`).
-    let Some(encoding) = encoding else {
-        if debug {
-            return Err(WriterError::Invalid("missing debug encoding length".into()));
-        }
+    let Some(width) = code_width(font_id, scope, page, scoped, all, o, debug)? else {
         emitter.flush_pending_tj();
         return Ok(());
     };
-    let width = usize::try_from((encoding * 2).max(0))
-        .map_err(|_| WriterError::Invalid("encoding width".into()))?;
 
     let mut owned_preamble = Vec::new();
     let mut has_passthrough = false;
@@ -2793,6 +2832,7 @@ fn render_curve(
     c: &CurveRef<'_>,
     emitter: &mut StreamEmitter,
     form_inv_ctm: Option<[f64; 6]>,
+    code_width: Option<usize>,
 ) -> Result<()> {
     let raw_m = *pools
         .curve_ctms
@@ -2841,6 +2881,55 @@ fn render_curve(
             push_space_if_needed(&mut emitter.stream);
             append_pdf_name(&mut emitter.stream, name);
             emitter.stream.extend_from_slice(b" sh Q\n");
+        }
+        CurveKind::TurnedGlyph {
+            font_key,
+            font_size,
+            text_matrix: t,
+            cid,
+            render_mode,
+        } => {
+            let Some(code_width) = code_width else {
+                return Ok(());
+            };
+            emitter.close_group();
+            let mut clip_buf = Vec::new();
+            append_clip_chain(&mut clip_buf, c.clip, pools.clips, target_ctm)?;
+
+            emitter.stream.extend_from_slice(b"q");
+            relocation(&mut emitter.stream, reloc);
+            if !ctm_is_id {
+                append_matrix_cm(&mut emitter.stream, &m);
+            }
+            for part in [&gs_bytes, &clip_buf] {
+                if !part.is_empty() {
+                    push_space_if_needed(&mut emitter.stream);
+                    emitter.stream.extend_from_slice(part);
+                }
+            }
+            push_space_if_needed(&mut emitter.stream);
+            if *render_mode != SourceRenderMode::Fill {
+                append_fmt(
+                    &mut emitter.stream,
+                    format_args!("{} Tr ", render_mode.pdf_mode()),
+                );
+            }
+            let mut orient = Vec::new();
+            for v in [t.a, t.b, t.c, t.d] {
+                append_number(&mut orient, v);
+                orient.push(b' ');
+            }
+            orient.pop();
+            append_character_prefix(
+                &mut emitter.stream,
+                font_key,
+                *font_size,
+                std::str::from_utf8(&orient).map_err(|e| WriterError::Invalid(e.to_string()))?,
+                t.e,
+                t.f,
+            );
+            append_character_glyph_bytes(&mut emitter.stream, *cid, code_width);
+            emitter.stream.extend_from_slice(b" Q\n");
         }
         CurveKind::Path {
             fill_background,

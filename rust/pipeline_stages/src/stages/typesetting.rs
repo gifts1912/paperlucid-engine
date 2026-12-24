@@ -965,6 +965,7 @@ fn is_filled(kind: &CurveKind) -> bool {
             fill_background, ..
         } => *fill_background,
         CurveKind::Shading { .. } => true,
+        CurveKind::TurnedGlyph { .. } => false,
     }
 }
 
@@ -1472,6 +1473,11 @@ impl Typesetting {
                 }
             );
             if !is_invisible_tr3 {
+                boxes.push(*c.bounding_box());
+            }
+        }
+        for c in page.curves() {
+            if matches!(c.kind(), CurveKind::TurnedGlyph { .. }) {
                 boxes.push(*c.bounding_box());
             }
         }
