@@ -10,6 +10,7 @@ from typing import Literal
 
 from babeldoc.babeldoc_exception.BabelDOCException import TranslationFailedError
 from babeldoc.const import CACHE_FOLDER
+from babeldoc.format.pdf.links import TextPlaces
 from babeldoc.format.pdf.split_manager import BaseSplitStrategy
 from babeldoc.format.pdf.split_manager import PageCountStrategy
 from babeldoc.glossary import Glossary
@@ -434,6 +435,7 @@ class TranslationConfig:
         self.doc_layout_model = doc_layout_model
 
         self.untranslated = UntranslatedText()
+        self.text_places = TextPlaces()
         # Where this part starts in the document, when it is translated in parts
         self.part_start_page = 0
         self.shared_context_cross_split_part = SharedContextCrossSplitPart()

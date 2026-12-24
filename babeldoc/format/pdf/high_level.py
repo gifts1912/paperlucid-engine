@@ -26,6 +26,7 @@ from babeldoc.format.pdf.document_il.backend.pdf_assembler import SUBSET_FONT_ST
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import reproduce_cmap
 from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
+from babeldoc.format.pdf.links import restore_links
 from babeldoc.format.pdf.result_merger import ResultMerger
 from babeldoc.format.pdf.sideways_pages import turn_upright
 from babeldoc.format.pdf.split_manager import SplitManager
@@ -811,6 +812,10 @@ def do_translate(
             logger.error(
                 f"Failed to migrate TOC from {translation_config.input_file}: {e}"
             )
+        try:
+            restore_links(translation_config, result)
+        except Exception:
+            logger.exception("could not put the links back")
         if translation_config.deterministic_output:
             finalize_deterministic_pdf_outputs(result)
         pm.translate_done(result)

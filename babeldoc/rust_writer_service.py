@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pymupdf
 
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
+from babeldoc.format.pdf.links import halves
+from babeldoc.format.pdf.links import record_paragraphs
 from babeldoc.format.pdf.sideways_pages import turn_back
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,7 @@ class WriterFileService:
         self.documents = []
         self.translated = self.original = self.dual = None
         self.glossary_path = None
+        self.kept_pages = None
 
     def _own(self, pdf):
         self.documents.append(pdf)
@@ -37,6 +40,20 @@ class WriterFileService:
     def open_translated(self, path):
         self.translated = self._own(pymupdf.open(path))
         turn_back(self.translated, self.turned_pages)
+
+    def paragraphs(self, pages):
+        """Where the letters of the translation are, to put the links back at the end."""
+        back = {
+            number: state["matrix"].split()
+            for number in range(self.translated.page_count)
+            if (state := self.turned_pages.get(self.translated.page_xref(number)))
+        }
+        record_paragraphs(
+            self.config.text_places,
+            self.config.part_start_page,
+            pages,
+            {number: [float(x) for x in matrix] for number, matrix in back.items()},
+        )
 
     def open_original(self, path):
         self.original = self._own(pymupdf.open(path))
@@ -68,6 +85,7 @@ class WriterFileService:
         )
 
     def keep_original(self, pages):
+        self.kept_pages = sorted(pages)
         self.original.delete_pages(list(set(range(len(self.original))) - set(pages)))
 
     def save_decompressed_mono(self, path):
@@ -111,6 +129,13 @@ class WriterFileService:
         )
 
     def make_side_by_side(self, first, path):
+        numbers = self.kept_pages or range(self.original.page_count)
+        for number, original, translated in zip(
+            numbers, self.original, self.translated, strict=False
+        ):
+            self.config.text_places.halves[self.config.part_start_page + number] = (
+                halves(original, translated, original.rotation, first)
+            )
         self.dual = self._own(
             self.creator.create_side_by_side_dual_pdf(
                 self.original,

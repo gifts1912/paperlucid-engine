@@ -5,7 +5,10 @@ use crate::callbacks::{
     Recorder, Request,
 };
 use crate::font_mapper::FontMapperHandle;
-use babeldoc_ir::{WriterIrDocument, WriterIrPage};
+use babeldoc_ir::{
+    BoundingBox, StylesAndFormulasCharacterPayload, UnicodeDecodeStatus, WriterCharacterPayload,
+    WriterIrDocument, WriterIrPage, WriterParagraphContent,
+};
 use babeldoc_pipeline_stages::ProgressReporter;
 use babeldoc_writer_core as core;
 use pyo3::prelude::*;
@@ -253,6 +256,60 @@ fn debug_pdf<F: FileLayer>(
     }
     Ok(())
 }
+/// Where every letter of the paragraphs is, as JSON: `[page, [[box in the source, letters,
+/// their boxes], ...]]`. The links are put back with it.
+fn paragraph_letters(ir: &WriterIrDocument) -> String {
+    let short = |b: &BoundingBox| [b.x, b.y, b.x2, b.y2].map(|v| (v * 100.0).round() / 100.0);
+    let decoded = |decode: &UnicodeDecodeStatus| match decode {
+        UnicodeDecodeStatus::Decoded { text } => text.clone(),
+        UnicodeDecodeStatus::FallbackCid { .. } => "\u{fffd}".into(),
+    };
+    let mut pages = Vec::new();
+    for page in ir.pages() {
+        let mut paragraphs = Vec::new();
+        for paragraph in page.paragraphs() {
+            let Some(source) = paragraph
+                .source_bounding_box()
+                .as_ref()
+                .or(paragraph.bounding_box().as_ref())
+            else {
+                continue;
+            };
+            let (mut letters, mut boxes) = (Vec::new(), Vec::new());
+            for item in paragraph.content() {
+                match item {
+                    WriterParagraphContent::RenderedCharacter { value } => {
+                        letters.push(match value.payload() {
+                            WriterCharacterPayload::SourceGlyph { decode, .. } => decoded(decode),
+                            WriterCharacterPayload::SyntheticSpace { .. } => " ".into(),
+                            WriterCharacterPayload::RenderedGlyph { char_unicode, .. } => {
+                                char_unicode.clone()
+                            }
+                        });
+                        boxes.push(short(value.bounding_box()));
+                    }
+                    WriterParagraphContent::Formula { id } => {
+                        let Some(formula) = page.formulas().try_get(*id) else {
+                            continue;
+                        };
+                        for value in &formula.characters {
+                            letters.push(match value.payload() {
+                                StylesAndFormulasCharacterPayload::SourceGlyph {
+                                    decode, ..
+                                } => decoded(decode),
+                                _ => " ".into(),
+                            });
+                            boxes.push(short(value.bounding_box()));
+                        }
+                    }
+                }
+            }
+            paragraphs.push(json!([short(source), letters, boxes]));
+        }
+        pages.push(json!([page.page_number().0, paragraphs]));
+    }
+    Value::from(pages).to_string()
+}
 fn debug_available_fonts(
     pdf: &core::PdfDocument,
     ir: &WriterIrDocument,
@@ -290,6 +347,7 @@ fn attempt<F: FileLayer>(
     flag.checkpoint()?;
     pdf.save(&cfg.translated).map_err(core_error)?;
     file.call("write", "open_translated", (cfg.translated.clone(),))?;
+    file.call("write", "paragraphs", (paragraph_letters(ir),))?;
     flag.checkpoint()?;
     let has_bg_ocr = ir.pages().iter().any(|page| {
         page.paragraphs()
