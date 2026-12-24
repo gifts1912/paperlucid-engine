@@ -61,6 +61,8 @@ struct Output {
     input: ordinary_stage::TranslateInput,
     text: String,
     fallback: bool,
+    /// The original text, because every translation lost a formula.
+    kept_original: bool,
     fallback_prompt: Option<String>,
     tracker_kind: stage::GroupKind,
     tracker_group: usize,
@@ -216,6 +218,58 @@ fn request_args(
     let kwargs = PyDict::new(py);
     kwargs.set_item("rate_limit_params", params)?;
     Ok((args, kwargs.unbind()))
+}
+
+/// Tells the configuration which paragraphs keep their original text. It raises an exception
+/// when so many requests failed that the result is not a translation.
+fn report_untranslated(
+    py: Python<'_>,
+    config: &Bound<'_, PyAny>,
+    document: &StylesAndFormulasIrDocument,
+    outputs: &[Output],
+    errors: &HashMap<(usize, usize), String>,
+    jobs: &HashMap<(usize, usize), ordinary::Job>,
+) -> PyResult<()> {
+    let start_page = config
+        .getattr(pyo3::intern!(py, "part_start_page"))?
+        .extract::<u32>()?;
+    let page_number = |page: usize| start_page + document.pages()[page].page_number().0 + 1;
+    let requested = outputs
+        .iter()
+        .map(|output| ((output.job.page, output.job.paragraph), &output.job))
+        .collect::<HashMap<_, _>>();
+    let translated_chars: usize = requested
+        .values()
+        .map(|job| job.tracker_unicode.chars().count())
+        .sum();
+    let mut failed = errors.keys().copied().collect::<Vec<_>>();
+    failed.sort_unstable();
+    let failed_chars: usize = failed
+        .iter()
+        .filter_map(|key| jobs.get(key))
+        .map(|job| job.tracker_unicode.chars().count())
+        .sum();
+    let failed_pages = failed.iter().map(|key| page_number(key.0)).collect::<Vec<_>>();
+    let mut kept_pages = outputs
+        .iter()
+        .filter(|output| output.kept_original)
+        .map(|output| page_number(output.job.page))
+        .collect::<Vec<_>>();
+    kept_pages.sort_unstable();
+    let reason = failed.first().map_or("", |key| errors[key].as_str());
+    config
+        .getattr(pyo3::intern!(py, "untranslated"))?
+        .call_method1(
+            "add",
+            (
+                translated_chars + failed_chars,
+                failed_chars,
+                failed_pages,
+                kept_pages,
+                reason,
+            ),
+        )?;
+    Ok(())
 }
 
 fn pages_and_jobs(
@@ -894,6 +948,7 @@ pub fn process(
                                 input: input.clone(),
                                 text,
                                 fallback: false,
+                kept_original: false,
                                 fallback_prompt: None,
                                 tracker_kind,
                                 tracker_group,
@@ -1021,6 +1076,7 @@ pub fn process(
                                                 input: input_for_task,
                                                 text,
                                                 fallback: true,
+                                                kept_original: !check.lost.is_empty(),
                                                 fallback_prompt: Some(prompt),
                                                 tracker_kind: indices.0,
                                                 tracker_group: indices.1,
@@ -1029,12 +1085,6 @@ pub fn process(
                                         }
                                         Ok(None) => Ok(PoolBOutcome::Done(None)),
                                         Err(crate::callbacks::CallbackError::Python(err)) => {
-                                            babeldoc_ir::known_wrong!(
-                                                id = "H1-pool-b-silent",
-                                                stage = "Translation",
-                                                summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
-                                                stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
-                                            );
                                             Ok(PoolBOutcome::PythonError {
                                                 page: job_for_task.page,
                                                 paragraph: job_for_task.paragraph,
@@ -1090,6 +1140,8 @@ pub fn process(
         .map(|pattern| regex.compile(pattern, true))
         .collect()
     })?;
+
+    report_untranslated(py, config, &document, &outputs, &pool_b_errors, &by_id)?;
 
     let mut applied_by_id: HashMap<(usize, usize), AppliedLlmParagraph> = HashMap::new();
     for output in outputs {

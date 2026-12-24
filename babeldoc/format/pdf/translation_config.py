@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from babeldoc.babeldoc_exception.BabelDOCException import TranslationFailedError
 from babeldoc.const import CACHE_FOLDER
 from babeldoc.format.pdf.split_manager import BaseSplitStrategy
 from babeldoc.format.pdf.split_manager import PageCountStrategy
@@ -17,6 +18,9 @@ from babeldoc.progress_monitor import ProgressMonitor
 from babeldoc.translator.translator import BaseTranslator
 
 logger = logging.getLogger(__name__)
+
+# When requests fail for more than this share of the text, the translation has failed.
+MAX_FAILED_SHARE = 0.1
 
 
 class WatermarkOutputMode(enum.Enum):
@@ -40,6 +44,50 @@ class OcrModeSnapshot:
     skip_scanned_detection: bool = False
     disable_rich_text_translate: bool = False
     remove_non_formula_lines: bool = False
+
+
+class UntranslatedText:
+    """The paragraphs that show their original text after the translation.
+
+    One object for the whole document, also when it is translated in parts.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.requested_chars = 0
+        self.failed_chars = 0
+        # Page numbers, one for each paragraph: its request failed, or every
+        # translation of it lost a formula.
+        self.failed_pages: list[int] = []
+        self.kept_pages: list[int] = []
+
+    def add(
+        self,
+        requested_chars: int,
+        failed_chars: int,
+        failed_pages: list[int],
+        kept_pages: list[int],
+        reason: str,
+    ):
+        """Called by the translation stage; raises when too much text has failed."""
+        with self._lock:
+            self.requested_chars += requested_chars
+            self.failed_chars += failed_chars
+            self.failed_pages.extend(failed_pages)
+            self.kept_pages.extend(kept_pages)
+            requested, failed = self.requested_chars, self.failed_chars
+        if not failed_pages:
+            return
+        logger.warning(
+            "%s paragraphs were not translated, on pages %s: %s",
+            len(failed_pages),
+            sorted(set(failed_pages)),
+            reason,
+        )
+        if failed > requested * MAX_FAILED_SHARE:
+            raise TranslationFailedError(
+                f"{failed / requested:.0%} of the text was not translated: {reason}"
+            )
 
 
 class SharedContextCrossSplitPart:
@@ -385,6 +433,9 @@ class TranslationConfig:
             doc_layout_model = DocLayoutModel.load_available()
         self.doc_layout_model = doc_layout_model
 
+        self.untranslated = UntranslatedText()
+        # Where this part starts in the document, when it is translated in parts
+        self.part_start_page = 0
         self.shared_context_cross_split_part = SharedContextCrossSplitPart()
         self.shared_context_cross_split_part.initialize_glossaries(
             initial_user_glossaries
@@ -703,6 +754,9 @@ class TranslateResult:
         self.auto_extracted_glossary_path = auto_extracted_glossary_path
         self.total_valid_character_count = None
         self.total_valid_text_token_count = None
+        # Page numbers, one for each paragraph that still shows its original text
+        self.failed_paragraph_pages: list[int] = []
+        self.kept_paragraph_pages: list[int] = []
 
     def __str__(self):
         """Return a human-readable string representation of the translation result."""
@@ -743,6 +797,12 @@ class TranslateResult:
         ):
             result.append(
                 f"\tAuto-extracted glossary: {self.auto_extracted_glossary_path}"
+            )
+
+        if self.failed_paragraph_pages:
+            result.append(
+                f"\tNot translated: {len(self.failed_paragraph_pages)} paragraphs, "
+                f"on pages {sorted(set(self.failed_paragraph_pages))}"
             )
 
         if hasattr(self, "peak_memory_usage") and self.peak_memory_usage:

@@ -660,6 +660,7 @@ def do_translate(
                                 part_config = copy.copy(translation_config)
                                 part_config._capture_part_index = i
                                 part_config.skip_clean = True
+                                part_config.part_start_page = split_point.start_page
                                 should_translate_pages = []
                                 for page in range(
                                     split_point.start_page, split_point.end_page + 1
@@ -795,6 +796,9 @@ def do_translate(
                 result.total_valid_text_token_count = 0
             except Exception:
                 pass
+        untranslated = translation_config.untranslated
+        result.failed_paragraph_pages = sorted(untranslated.failed_pages)
+        result.kept_paragraph_pages = sorted(untranslated.kept_pages)
         result.original_pdf_path = translation_config.input_file
         result.peak_memory_usage = peak_memory_usage
 

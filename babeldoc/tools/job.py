@@ -10,8 +10,15 @@ Request:  {"input": path, "output_dir": path, "work_dir": path, "base_url": url,
            "pages": "1-3" or null, "workers": 30, "ignore_cache": false}
 Answers:  {"type": "ready"}
           {"type": "progress", "stage": name, "current": n, "total": n, "overall": 0-100}
-          {"type": "finish", "mono": path, "dual": path, "seconds": n, "tokens": n}
+          {"type": "finish", "mono": path, "dual": path, "seconds": n, "tokens": n,
+           "failed_pages": [n], "kept_pages": [n]}
           {"type": "error", "code": name, "message": text}
+
+`failed_pages` has the page number of each paragraph whose request failed; the same request
+again translates only these, because the others are in the cache. `kept_pages` has those that
+keep their original text because every translation lost a formula. When requests failed for
+more than a tenth of the text, the answer is the error "TranslationFailedError" and there is
+no PDF.
 """
 
 from __future__ import annotations
@@ -114,10 +121,15 @@ def _translate(request: dict, send) -> None:
                     dual=str(result.dual_pdf_path),
                     seconds=round(result.total_seconds, 1),
                     tokens=translator.token_count.value,
+                    failed_pages=result.failed_paragraph_pages,
+                    kept_pages=result.kept_paragraph_pages,
                 )
                 return
             if kind == "error":
-                raise RuntimeError(str(event.get("error")))
+                error = event.get("error")
+                if isinstance(error, Exception):
+                    raise error
+                raise RuntimeError(str(error))
             if "overall_progress" in event:
                 send(
                     type="progress",

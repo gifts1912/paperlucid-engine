@@ -743,6 +743,7 @@ async def main():
     total_term_extraction_completion_tokens = 0
     total_term_extraction_cache_hit_prompt_tokens = 0
 
+    failed_files = 0
     for file in pending_files:
         # 清理文件路径，去除两端的引号
         file = file.strip("\"'")
@@ -826,6 +827,7 @@ async def main():
                     logger.debug(event)
                 if event["type"] == "error":
                     logger.error(f"Error: {event['error']}")
+                    failed_files += 1
                     break
                 if event["type"] == "finish":
                     result = event["translate_result"]
@@ -859,6 +861,8 @@ async def main():
             term_extraction_translator.completion_token_count.value,
             term_extraction_translator.cache_hit_prompt_token_count.value,
         )
+    if failed_files:
+        sys.exit(1)
 
 
 def create_progress_handler(
