@@ -831,10 +831,36 @@ pub enum UnicodePart<'a, C: CharacterLike> {
     Text(&'a str),
 }
 
+/// The width from which a gap between two characters of a line is a space. Each gap comes with
+/// the height of the character before it.
+///
+/// The narrowest gap of a line may only be loose lettering, so the second narrowest one counts,
+/// unless the narrowest is as wide as a space can get in justified text. Without that exception
+/// every line lost its narrowest space, as in "Liet al.".
+pub fn narrowest_space(gaps: &[(f64, f64)]) -> f64 {
+    const TIGHT_SPACE: f64 = 0.13;
+    let mut widths = gaps
+        .iter()
+        .map(|gap| gap.0)
+        .filter(|width| *width > 1.0)
+        .collect::<Vec<_>>();
+    widths.sort_by(f64::total_cmp);
+    widths.dedup_by(|a, b| a == b);
+    let usual = match widths.as_slice() {
+        [] => 1.0,
+        [one] => *one,
+        many => many[1],
+    };
+    gaps.iter()
+        .filter(|(width, height)| *width > 1.0 && *width >= TIGHT_SPACE * height)
+        .map(|gap| gap.0)
+        .fold(usual, f64::min)
+}
+
 pub fn get_char_unicode_string<C: CharacterLike>(
     parts: &[UnicodePart<'_, C>],
 ) -> Result<String, LayoutHelperError> {
-    let mut distances = Vec::new();
+    let mut gaps = Vec::new();
     for pair in parts.windows(2) {
         if let [
             UnicodePart::Character(first),
@@ -847,19 +873,10 @@ pub fn get_char_unicode_string<C: CharacterLike>(
             let second_box = second
                 .char_bounding_box()
                 .ok_or(LayoutHelperError::MissingCoordinate("character.box"))?;
-            let distance = second_box.x - first_box.x2;
-            if distance > 1.0 {
-                distances.push(distance);
-            }
+            gaps.push((second_box.x - first_box.x2, first_box.y2 - first_box.y));
         }
     }
-    distances.sort_by(f64::total_cmp);
-    distances.dedup_by(|a, b| a == b);
-    let median = match distances.as_slice() {
-        [] => 1.0,
-        [one] => *one,
-        many => many[1],
-    };
+    let median = narrowest_space(&gaps);
     let mut pieces = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let UnicodePart::Character(character) = part else {

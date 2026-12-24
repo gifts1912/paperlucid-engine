@@ -1,5 +1,5 @@
 //! Serial typesetting over `babeldoc-ir`. Geometry trials use private numeric caches.
-use crate::shared::layout_helper::decode_status_text;
+use crate::shared::layout_helper::{decode_status_text, CharacterLike, Layout};
 use crate::translation::ordinary::{skip_translation_to_add_debug_information, tr_content_to_adi_content};
 use crate::translation::python_semantics::python_strip;
 use crate::{StageContext, StageError};
@@ -1356,8 +1356,30 @@ impl Typesetting {
         for comp in p.content() {
             match comp {
                 AddDebugInformationParagraphContent::StyledSourceText { value } => {
+                    let mut last: Option<StylesAndFormulasCharacter> = None;
+                    let mut word = String::new();
+                    let names = is_citation(value.characters());
                     for ch in value.characters() {
                         let sf_ch = to_sf_from_add_debug_char(ch);
+                        // "Izac-" and "ard" of the next line are one name.
+                        if names && last.as_ref().is_some_and(|l| is_cut_name(l, &sf_ch, &word)) {
+                            out.pop();
+                        }
+                        // An address that is cut at the end of a line goes on without a space.
+                        let space = last.as_ref().filter(|_| !word.contains(['/', '@']));
+                        if let Some(space) = space.and_then(|l| line_end_space(l, &sf_ch)) {
+                            word.clear();
+                            out.push(TypesettingUnit::from_character(
+                                read_sf_character(&space, styles, is_debug_overlay),
+                                p.scope().clone(),
+                                is_debug_overlay,
+                            ));
+                        }
+                        match sf_ch.char_unicode_cow() {
+                            Some(text) if !python_strip(&text).is_empty() => word.push_str(&text),
+                            _ => word.clear(),
+                        }
+                        last = Some(sf_ch.clone());
                         out.push(TypesettingUnit::from_character(
                             read_sf_character(&sf_ch, styles, is_debug_overlay),
                             p.scope().clone(),
@@ -2448,6 +2470,74 @@ fn adi_content_to_ts_content(
     out
 }
 
+/// Whether kept letters name the authors of a work, as in "Izacard et al."
+fn is_citation(characters: &[babeldoc_ir::AddDebugInformationCharacter]) -> bool {
+    let text = characters
+        .iter()
+        .filter_map(|c| to_sf_from_add_debug_char(c).char_unicode_cow().map(|t| t.into_owned()))
+        .collect::<String>();
+    text.contains("et al") || text.contains("etal")
+}
+
+/// Whether the hyphen `last` only cuts a name at the end of a line. `word` is the name up to it.
+fn is_cut_name(
+    last: &StylesAndFormulasCharacter,
+    next: &StylesAndFormulasCharacter,
+    word: &str,
+) -> bool {
+    let letters = |text: &str| text.chars().all(char::is_alphabetic);
+    word.strip_suffix(['-', '\u{2010}'])
+        .is_some_and(|w| letters(w) && w.starts_with(char::is_uppercase))
+        && next
+            .char_unicode_cow()
+            .is_some_and(|t| letters(&t) && t.starts_with(char::is_lowercase))
+        && Layout::is_newline(Some(last), next)
+}
+
+/// The space between two words that stand in different lines of the original. Text that keeps
+/// its original letters, like the name in "(Lewis et al., 2020)", is set in one line.
+fn line_end_space(
+    last: &StylesAndFormulasCharacter,
+    next: &StylesAndFormulasCharacter,
+) -> Option<StylesAndFormulasCharacter> {
+    let end = |c: &StylesAndFormulasCharacter, first: bool| {
+        let text = c.char_unicode_cow()?;
+        let c = if first {
+            text.chars().next()
+        } else {
+            text.chars().last()
+        };
+        // Chinese and Japanese have no spaces, and "well-" goes on without one.
+        c.filter(|c| *c < '\u{2e80}' && !c.is_whitespace())
+    };
+    let (a, b) = (end(last, false)?, end(next, true)?);
+    if !(a.is_alphanumeric() || ".,;:)]&".contains(a))
+        || !(b.is_alphanumeric() || "([&".contains(b))
+    {
+        return None;
+    }
+    let l = *last.bounding_box();
+    if !Layout::is_newline(Some(last), next) {
+        return None;
+    }
+    let b = BoundingBox {
+        x: l.x2,
+        x2: l.x2 + 0.25 * (l.y2 - l.y),
+        ..l
+    };
+    Some(StylesAndFormulasCharacter::new(
+        *last.style(),
+        b,
+        last.render_order().clone(),
+        b.x2 - b.x,
+        false,
+        *last.scale(),
+        false,
+        None,
+        StylesAndFormulasCharacterPayload::SyntheticSpace { visual_bbox: b },
+    ))
+}
+
 fn into_typesetting_paragraph(adi_p: AddDebugInformationParagraph) -> TypesettingParagraph {
     let source_bounding_box = *adi_p.bounding_box();
     let initial_content = match adi_p.translation_outcome() {
@@ -2577,6 +2667,57 @@ mod tests {
         assert_eq!(edge_of_drawing(&text, &row_line, false), None);
         assert_eq!(edge_of_drawing(&text, &row_line, true), Some(46.5));
         assert_eq!(edge_of_drawing(&text, &b(20., 0., 60., 300.), false), None);
+    }
+
+    #[test]
+    fn kept_words_from_two_lines_get_a_space() {
+        let letter = |text: &str, x: f64, y: f64| {
+            let b = BoundingBox {
+                x,
+                y,
+                x2: x + 5.,
+                y2: y + 10.,
+            };
+            StylesAndFormulasCharacter::new(
+                babeldoc_ir::StyleId(0),
+                b,
+                babeldoc_ir::RenderOrder::Original { order: 0, sub: 0 },
+                5.,
+                false,
+                None,
+                false,
+                None,
+                StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: 1,
+                    decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: text.into() },
+                    visual_bbox: b,
+                    scope: babeldoc_ir::RenderScope::PageMainStream,
+                    render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                    visibility: babeldoc_ir::SourceVisibilitySignals {
+                        ca_zero: false,
+                        white_text: false,
+                        clipped: false,
+                        occluded_by_bg: false,
+                    },
+                },
+            )
+        };
+        let space = |a: &str, b: &str| {
+            line_end_space(&letter(a, 200., 20.), &letter(b, 10., 5.)).map(|c| *c.advance())
+        };
+        assert_eq!(space("s", "e"), Some(2.5));
+        assert_eq!(space(",", "2"), Some(2.5));
+        assert_eq!(space("-", "b"), None);
+        assert_eq!(space("中", "文"), None);
+        let cut = |word: &str, next: &str| {
+            is_cut_name(&letter("-", 200., 20.), &letter(next, 10., 5.), word)
+        };
+        assert!(cut("Izac-", "a"));
+        assert!(!cut("Ben-", "D"));
+        assert!(!cut("low-", "c"));
+        // In one line
+        assert!(!is_cut_name(&letter("-", 10., 5.), &letter("a", 15., 5.), "Izac-"));
+        assert!(line_end_space(&letter("s", 10., 5.), &letter("e", 15., 5.)).is_none());
     }
 
     #[test]

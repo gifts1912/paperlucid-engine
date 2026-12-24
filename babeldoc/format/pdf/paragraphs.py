@@ -25,11 +25,41 @@ from babeldoc.format.pdf.links import _letters
 from babeldoc.format.pdf.links import _plain
 from babeldoc.format.pdf.links import _Text
 
+# A word that is cut at the end of a line, with the letters and hyphens before the cut
+_CUT = re.compile(r"((?:[A-Za-z]+[-‐])*[A-Za-z]+)[-‐\u00ad]\s+([a-z]+)")
+_WORD = re.compile(r"[a-z]+(?:-[a-z]+)*")
 
-def _tidy(text):
-    # A word that is cut at the end of a line; "low-" and "cost" keep the hyphen by chance.
-    text = re.sub(r"(?<=[a-z])[-‐\u00ad]\s+(?=[a-z])", "", text)
-    return re.sub(r"\s+", " ", text).strip()
+
+def _words(texts):
+    """The words of the paper that stand in one line, in small letters."""
+    words = set()
+    for text in texts:
+        for word in _WORD.findall(_CUT.sub(" ", text).replace("‐", "-").lower()):
+            words.add(word)
+            words.update(word.split("-"))
+    return words
+
+
+def _tidy(text, words=frozenset()):
+    """Join the words that are cut at the end of a line.
+
+    The hyphen belongs to the word, as in "low-cost", when the paper writes it like that
+    elsewhere, or when it uses both parts but never the joined word. It also does behind an
+    abbreviation, as in "RNA-based".
+    """
+
+    def join(cut):
+        if cut[2] in ("and", "or", "to"):
+            return cut[0]  # "pre- and post-operative"
+        left, right = cut[1].replace("‐", "-").lower(), cut[2]
+        last = left.rsplit("-", 1)[-1]
+        joined = f"{left}{right}" in words or f"{last}{right}" in words
+        parts = min(len(last), len(right)) > 2 and last in words and right in words
+        compound = cut[1][-1].isupper() or f"{left}-{right}" in words
+        keep = compound or (parts and not joined)
+        return f"{cut[1]}{'-' if keep else ''}{right}"
+
+    return re.sub(r"\s+", " ", _CUT.sub(join, text)).strip()
 
 
 def _source_texts(page, boxes):
@@ -46,7 +76,7 @@ def _source_texts(page, boxes):
         last = next((i for i in order if _inside(near[i], box)), None)
         if last is not None:
             texts[last].append(letter)
-    return [_tidy("".join(t)) for t in texts]
+    return ["".join(t) for t in texts]
 
 
 def _short(box):
@@ -55,35 +85,37 @@ def _short(box):
 
 def write_paragraphs(config, path: Path) -> Path:
     places = config.text_places
-    pages, out = [], []
+    pages, out, sources = [], [], {}
     with pymupdf.open(config.input_file) as original:
         for n in sorted(places.paragraphs):
             rotation = original[n].rotation
             page = _plain(original[n])
+            sources[n] = _source_texts(page, [p[0] for p in places.paragraphs[n]])
             pages.append(
                 {"page": n + 1, "size": _short(page.mediabox), "rotation": rotation}
             )
-            paragraphs = places.paragraphs[n]
-            sources = _source_texts(page, [p[0] for p in paragraphs])
-            for (box, letters, boxes, number), source in zip(
-                paragraphs, sources, strict=True
-            ):
-                target = _Text(zip(letters, boxes, strict=True))
-                text = _tidy(target.string)
-                if not source and not text:
-                    continue
-                out.append(
-                    {
-                        "page": n + 1,
-                        "kind": places.kinds.get(n, {}).get(number, ""),
-                        "box": _short(box),
-                        "lines": [
-                            _short(b) for b in target.rects(0, len(target.string))
-                        ],
-                        "source": source,
-                        "target": text,
-                    }
-                )
+    words = _words(text for texts in sources.values() for text in texts)
+    for n, texts in sources.items():
+        for (box, letters, boxes, number), text in zip(
+            places.paragraphs[n], texts, strict=True
+        ):
+            source = _tidy(text, words)
+            translated = _Text(zip(letters, boxes, strict=True))
+            target = _tidy(translated.string, words)
+            if not source and not target:
+                continue
+            out.append(
+                {
+                    "page": n + 1,
+                    "kind": places.kinds.get(n, {}).get(number, ""),
+                    "box": _short(box),
+                    "lines": [
+                        _short(b) for b in translated.rects(0, len(translated.string))
+                    ],
+                    "source": source,
+                    "target": target,
+                }
+            )
     path.write_text(
         json.dumps(
             {"version": 1, "pages": pages, "paragraphs": out}, ensure_ascii=False

@@ -349,20 +349,14 @@ fn dummy(source: &ParagraphFinderCharacter, b: BoundingBox) -> ParagraphFinderCh
 pub fn add_spaces_to_lines(lines: &mut [ParagraphFinderLine]) -> Result<(), StageError> {
     for line in lines.iter_mut() {
         let cs = line.characters();
-        let mut distances = vec![];
-        for pair in cs.windows(2) {
-            let d = pair[1].bounding_box().x - pair[0].bounding_box().x2;
-            if d > 1. {
-                distances.push(d);
-            }
-        }
-        distances.sort_by(f64::total_cmp);
-        distances.dedup_by(|a, b| a == b);
-        let med = match distances.as_slice() {
-            [] => 1.,
-            [one] => *one,
-            many => many[1],
-        };
+        let gaps = cs
+            .windows(2)
+            .map(|pair| {
+                let (a, b) = (pair[0].bounding_box(), pair[1].bounding_box());
+                (b.x - a.x2, a.y2 - a.y)
+            })
+            .collect::<Vec<_>>();
+        let med = lh::narrowest_space(&gaps);
         let mut out = Vec::with_capacity(cs.len());
         for (i, ch) in cs.iter().enumerate() {
             out.push(ch.clone());
@@ -595,6 +589,7 @@ fn process_page(
         ch.set_formula_layout_id(fid);
         placed.push((ch, layout));
     }
+    rejoin_cut_lines(&mut placed, lp_page.styles());
     reclaim_stray_letters(&mut placed, lp_page.styles());
     compose_accents(&mut placed, lp_page.styles());
     for (idx, (ch, layout)) in placed.into_iter().enumerate() {
@@ -712,7 +707,14 @@ fn process_page(
                 .characters()
                 .first()
                 .is_some_and(lh::is_bullet_point);
+            let heading = j == 1
+                && is_heading_line(
+                    &paras[i].lines,
+                    paras[i].bounding_box.map_or(b.x2, |p| p.x2),
+                    lp_page.styles(),
+                );
             if DOTS_PATTERN.is_match(&text)
+                || heading
                 || (inputs.config.split_short_lines
                     && b.x2 - b.x < width * inputs.config.short_line_split_factor)
                 || bullet
@@ -947,6 +949,96 @@ fn glyph_size(c: &ParagraphFinderCharacter, styles: &StylePool) -> f64 {
     styles.get(*c.style()).font_size.unwrap_or(0.).abs()
 }
 
+/// Whether the first line is a heading that stands in one box with the text below it: it has a
+/// font of its own, which the next line does not use, and ends before the `right` edge.
+fn is_heading_line(lines: &[ParagraphFinderLine], right: f64, styles: &StylePool) -> bool {
+    let [first, second, ..] = lines else {
+        return false;
+    };
+    let fonts = |line: &ParagraphFinderLine| {
+        line.characters()
+            .iter()
+            .filter(|c| !space(&glyph_text(c)))
+            .map(|c| styles.get(*c.style()).font_key.clone())
+            .collect::<Vec<_>>()
+    };
+    let (heading, body) = (fonts(first), fonts(second));
+    let Some(start) = first.characters().first() else {
+        return false;
+    };
+    heading.len() > 3
+        && body.len() > 3
+        && heading.iter().all(|font| *font == heading[0])
+        && !body.contains(&heading[0])
+        && right - first.bounding_box().x2 > glyph_size(start, styles)
+}
+
+/// Distance from `a` to the next character `b` on the same baseline, in units of the text size.
+/// Infinite when the two are not in one line of the same size.
+fn gap_on_line(
+    a: &ParagraphFinderCharacter,
+    b: &ParagraphFinderCharacter,
+    styles: &StylePool,
+) -> f64 {
+    let (sa, sb) = (glyph_size(a, styles), glyph_size(b, styles));
+    let (ba, bb) = (a.bounding_box(), b.bounding_box());
+    if char_scope(a) != char_scope(b)
+        || (sa - sb).abs() > 0.1 * sa
+        || (ba.y - bb.y).abs() > 0.1 * sa
+        || bb.x < ba.x
+    {
+        return f64::INFINITY;
+    }
+    (bb.x - ba.x2) / sa.max(1.)
+}
+
+/// Gives the cut-off end of a line back to its paragraph. The box of a detected paragraph or
+/// title may start or end in the middle of a line, even in the middle of a word; the rest of
+/// that line was then translated on its own, as in "InfoAtlas: A Fou" and "ndation Model".
+fn rejoin_cut_lines(placed: &mut [PlacedCharacter], styles: &StylePool) {
+    const WORD_GAP: f64 = 0.4;
+    let solid: Vec<usize> = (0..placed.len())
+        .filter(|&i| !glyph_text(&placed[i].0).trim().is_empty())
+        .collect();
+    let undetected =
+        |layout: &Option<Layout>| layout.as_ref().is_some_and(|l| l.name == "fallback_line");
+    let mut start = 0;
+    while start < solid.len() {
+        let mut end = start;
+        while end + 1 < solid.len()
+            && placed[solid[end + 1]].1 == placed[solid[start]].1
+            && gap_on_line(&placed[solid[end]].0, &placed[solid[end + 1]].0, styles) < 1.
+        {
+            end += 1;
+        }
+        if undetected(&placed[solid[start]].1) {
+            let neighbour = |i: usize, left: usize, right: usize| {
+                let gap = gap_on_line(&placed[solid[left]].0, &placed[solid[right]].0, styles);
+                let layout = placed[solid[i]].1.clone();
+                (gap < WORD_GAP && lh::is_text_layout(layout.as_ref()) && !undetected(&layout))
+                    .then_some((gap, layout))
+            };
+            let before = (start > 0)
+                .then(|| neighbour(start - 1, start - 1, start))
+                .flatten();
+            let after = (end + 1 < solid.len())
+                .then(|| neighbour(end + 1, end, end + 1))
+                .flatten();
+            let owner = match (before, after) {
+                (Some(a), Some(b)) => Some(if b.0 < a.0 { b.1 } else { a.1 }),
+                (a, b) => a.or(b).map(|side| side.1),
+            };
+            if let Some(owner) = owner {
+                // The spaces in between belong to the line as well.
+                for place in &mut placed[solid[start]..=solid[end]] {
+                    place.1 = owner.clone();
+                }
+            }
+        }
+        start = end + 1;
+    }
+}
+
 /// Returns a tall letter to its own line when the box of a neighbouring formula, table or figure
 /// reaches over the top or the bottom of that line. Without this, single letters of a sentence
 /// stay behind in the original position.
@@ -955,19 +1047,8 @@ fn reclaim_stray_letters(placed: &mut [PlacedCharacter], styles: &StylePool) {
     let solid: Vec<usize> = (0..placed.len())
         .filter(|&i| !glyph_text(&placed[i].0).trim().is_empty())
         .collect();
-    // Distance to the next character on the same baseline, in units of the text size.
     let gap = |placed: &[PlacedCharacter], k: usize| -> f64 {
-        let (a, b) = (&placed[solid[k]].0, &placed[solid[k + 1]].0);
-        let (sa, sb) = (glyph_size(a, styles), glyph_size(b, styles));
-        let (ba, bb) = (a.bounding_box(), b.bounding_box());
-        if char_scope(a) != char_scope(b)
-            || (sa - sb).abs() > 0.1 * sa
-            || (ba.y - bb.y).abs() > 0.1 * sa
-            || bb.x < ba.x
-        {
-            return f64::INFINITY;
-        }
-        (bb.x - ba.x2) / sa.max(1.)
+        gap_on_line(&placed[solid[k]].0, &placed[solid[k + 1]].0, styles)
     };
     let mut k = 0;
     while k < solid.len() {
@@ -1359,3 +1440,176 @@ fn fix_overlap(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use babeldoc_ir::{CharacterStyle, SourceRenderMode, SourceVisibilitySignals, StyleId};
+
+    const DETECTED: u32 = 1;
+    const SINGLE_LINE: u32 = 2;
+
+    /// Letters 5 wide and 10 high; a `|` is a gap of 2, as wide as a narrow space.
+    fn letters(text: &str, x: f64, y: f64, style: usize) -> Vec<ParagraphFinderCharacter> {
+        let mut x = x;
+        let mut out = Vec::new();
+        for c in text.chars() {
+            if c == '|' {
+                x += 2.;
+                continue;
+            }
+            let b = BoundingBox {
+                x,
+                y,
+                x2: x + 5.,
+                y2: y + 10.,
+            };
+            out.push(ParagraphFinderCharacter::new(
+                StyleId(style),
+                b,
+                RenderOrder::Original { order: 0, sub: 0 },
+                5.,
+                false,
+                None,
+                false,
+                None,
+                ParagraphFinderCharacterPayload::SourceGlyph {
+                    cid: 0,
+                    decode: UnicodeDecodeStatus::Decoded { text: c.into() },
+                    visual_bbox: b,
+                    scope: RenderScope::PageMainStream,
+                    render_mode: SourceRenderMode::Fill,
+                    visibility: SourceVisibilitySignals {
+                        ca_zero: false,
+                        white_text: false,
+                        clipped: false,
+                        occluded_by_bg: false,
+                    },
+                },
+            ));
+            x += 5.;
+        }
+        out
+    }
+
+    fn styles() -> StylePool {
+        StylePool::from_vec(
+            ["Body", "Bold"]
+                .map(|font| CharacterStyle {
+                    graphic_state: GraphicStateId(0),
+                    font_key: Some(font.into()),
+                    font_size: Some(10.),
+                })
+                .to_vec(),
+        )
+    }
+
+    fn line(text: &str, x: f64, y: f64, style: usize) -> ParagraphFinderLine {
+        let cs = letters(text, x, y, style);
+        let boxes = cs.iter().map(|c| *c.bounding_box()).collect::<Vec<_>>();
+        ParagraphFinderLine::new(union_boxes(&boxes).unwrap(), cs)
+    }
+
+    /// The numbers of the layouts after the cut-off pieces have found their line.
+    fn owners(pieces: &[(&str, f64, f64, u32)]) -> Vec<u32> {
+        let mut placed = pieces
+            .iter()
+            .flat_map(|(text, x, y, id)| {
+                let name = if *id == SINGLE_LINE {
+                    "fallback_line"
+                } else {
+                    "plain text"
+                };
+                letters(text, *x, *y, 0)
+                    .into_iter()
+                    .map(|c| (c, Some(Layout::new(LayoutId(*id), name))))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        rejoin_cut_lines(&mut placed, &styles());
+        let mut start = 0;
+        pieces
+            .iter()
+            .map(|(text, ..)| {
+                let owner = placed[start].1.as_ref().unwrap().id.0;
+                start += text.chars().filter(|c| *c != '|').count();
+                owner
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_the_narrowest_space_of_a_line() {
+        // Gaps of 2.0, 2.5 and 3: the first one used to get lost.
+        let mut cs = letters("Li|et", 0., 0., 0);
+        cs.extend(letters("al.", 24.5, 0., 0));
+        cs.extend(letters("say", 42.5, 0., 0));
+        let boxes = cs.iter().map(|c| *c.bounding_box()).collect::<Vec<_>>();
+        let mut lines = [ParagraphFinderLine::new(union_boxes(&boxes).unwrap(), cs)];
+        add_spaces_to_lines(&mut lines).unwrap();
+        assert_eq!(text_chars(lines[0].characters()), "Li et al. say");
+    }
+
+    #[test]
+    fn loose_lettering_is_no_space() {
+        // 1.1 of 10 between the letters, 4 and 5 between the words
+        let gaps = [(1.1, 10.), (1.1, 10.), (4., 10.), (1.1, 10.), (5., 10.)];
+        assert_eq!(lh::narrowest_space(&gaps), 4.);
+        assert_eq!(lh::narrowest_space(&[(0.5, 10.)]), 1.);
+    }
+
+    #[test]
+    fn gives_cut_off_letters_back_to_their_line() {
+        // "A Fou" + "ndation": in the middle of a word, with a space inside of the piece
+        assert_eq!(
+            owners(&[
+                ("A|Fou", 0., 0., SINGLE_LINE),
+                ("ndation", 22., 0., DETECTED)
+            ]),
+            [DETECTED, DETECTED]
+        );
+        // The end of a line, and a cut between two words
+        assert_eq!(
+            owners(&[("fixe", 0., 0., DETECTED), ("d", 20., 0., SINGLE_LINE)]),
+            [DETECTED, DETECTED]
+        );
+        assert_eq!(
+            owners(&[("Fig", 0., 0., SINGLE_LINE), ("shows", 17.5, 0., DETECTED)]),
+            [DETECTED, DETECTED]
+        );
+    }
+
+    #[test]
+    fn leaves_other_lines_and_far_pieces_alone() {
+        // A label one letter width away, and the line below
+        assert_eq!(
+            owners(&[("Top", 0., 0., SINGLE_LINE), ("text", 25., 0., DETECTED)]),
+            [SINGLE_LINE, DETECTED]
+        );
+        assert_eq!(
+            owners(&[("Top", 0., 20., SINGLE_LINE), ("text", 15., 0., DETECTED)]),
+            [SINGLE_LINE, DETECTED]
+        );
+    }
+
+    #[test]
+    fn finds_a_heading_in_the_box_of_its_text() {
+        let body = || line("MapBuf|jointly|maps", 0., 0., 0);
+        assert!(is_heading_line(
+            &[line("Prior|Tool", 0., 12., 1), body()],
+            100.,
+            &styles()
+        ));
+        // Runs to the edge, so the sentence goes on in the next line
+        assert!(!is_heading_line(
+            &[line("A|bold|start|of|a|line", 0., 12., 1), body()],
+            100.,
+            &styles()
+        ));
+        // The first line is no different from the text
+        assert!(!is_heading_line(
+            &[line("Short", 0., 12., 0), body()],
+            100.,
+            &styles()
+        ));
+    }
+}
