@@ -19,3 +19,4 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | 2026-12-23 | Simplified Chinese output loads only its own and the Latin fonts; characters that they lack come from the fallback font. 简体中文只加载简中和西文字体，缺的字由备用字体补。 |
 | 2026-12-23 | Added `babeldoc/tools/job.py`, which translates one PDF as a child process and reports progress as lines of JSON. 新增 `babeldoc/tools/job.py`：以子进程翻译一篇 PDF，逐行输出 JSON 进度。 |
 | 2026-12-23 | Wide hats and other accents stay beside their letter, also when the file draws them several glyphs away. 宽尖帽等重音跟着所属字母走，即使文件里两者隔了几个字。 |
+| 2026-12-23 | A translation that lost a formula is requested again, up to three times, and then the paragraph keeps its original text; formulas that the model moved into a style tag are taken out again instead of disappearing. 译文丢了公式时自动重译，最多三次，仍然丢失就保留这一段的原文；被模型挪进样式标签里的公式会取出来，不再消失。 |

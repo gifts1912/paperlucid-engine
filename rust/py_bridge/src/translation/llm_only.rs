@@ -37,6 +37,10 @@ use std::{
     time::Duration,
 };
 
+/// How often one paragraph is translated on its own before its original text is kept.
+const FORMULA_ATTEMPTS: usize = 3;
+const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.il_translator_llm_only";
+
 #[derive(Clone)]
 struct Work {
     batch: stage::BatchPlan,
@@ -856,11 +860,34 @@ pub fn process(
                             }
                             slot.llm_translate_trackers.push(llm_tracker);
                         }
-                        let matching_outputs = item_outputs
+                        let mut matching_outputs = item_outputs
                             .iter()
                             .filter(|(index, _)| *index == pos)
                             .map(|(_, text)| text.clone())
                             .collect::<Vec<_>>();
+                        // A paragraph that lost a formula is translated again on its own.
+                        let formula_check = matching_outputs
+                            .iter()
+                            .map(|text| ordinary_stage::check_formulas(&input, text))
+                            .find(|check| !check.is_ok())
+                            .filter(|_| {
+                                job.fallback_input
+                                    .as_ref()
+                                    .is_some_and(|i| i.text.chars().count() >= min_length)
+                            });
+                        let wrong_outputs = if let Some(check) = &formula_check {
+                            if let Some(last) = slot.llm_translate_trackers.last_mut() {
+                                last.has_error = true;
+                                last.error_message = format!(
+                                    "Formulas lost: {:?}, repeated: {:?}, fallback.",
+                                    check.lost, check.repeated
+                                );
+                                last.fallback_to_translate = true;
+                            }
+                            std::mem::take(&mut matching_outputs).len()
+                        } else {
+                            0
+                        };
                         for text in matching_outputs {
                             outputs.push(Output {
                                 job: job.clone(),
@@ -877,7 +904,8 @@ pub fn process(
                         let fallback_times = fallback_indices
                             .iter()
                             .filter(|index| **index == pos)
-                            .count();
+                            .count()
+                            + wrong_outputs;
                         if fallback_times > 0 {
                             slot.pdf_unicode = Some(job.tracker_unicode.clone());
                             if let Some(fallback_input) = &job.fallback_input {
@@ -908,74 +936,115 @@ pub fn process(
                                 fallback_local.map(|(id, t)| (id.as_str(), t.as_str())),
                                 request.formula_hint.as_deref(),
                             );
-                            let prompt = ordinary_stage::render_prompt(
-                                &roles,
-                                &lang,
-                                &ordinary_stage::glossary_block(&text, &glossaries),
-                                &context,
-                                &text,
-                            );
+                            let glossary = ordinary_stage::glossary_block(&text, &glossaries);
+                            let render = {
+                                let (roles, lang) = (roles.clone(), lang.clone());
+                                move |reminder: &str| {
+                                    ordinary_stage::render_prompt(
+                                        &roles,
+                                        &lang,
+                                        &glossary,
+                                        &format!("{context}{reminder}"),
+                                        &text,
+                                    )
+                                }
+                            };
+                            let prompt = render(&formula_check.as_ref().map_or_else(
+                                String::new,
+                                |check| ordinary_stage::formula_reminder(&request.input, check, 1),
+                            ));
                             let fallback_token_count = request.paragraph_token_count;
-                            let (args, kwargs) = Python::attach(|py| {
-                                request_args(py, &prompt, fallback_token_count, false)
-                            })?;
                             let pool = Arc::clone(&pool_b);
                             let flag = flag.clone();
                             let p = progress.clone();
                             let job_id = format!("fallback:{}:{}", job.page, job.paragraph);
                             let job_for_task = job.clone();
                             let input_for_task = request.input;
-                            let fallback_prompt = prompt.clone();
                             let indices = (tracker_kind, tracker_group, tracker_index);
                             b_tasks.spawn(async move {
-                                let response = pool
-                                    .request(
-                                        "llm_translate",
-                                        job_id,
-                                        args,
-                                        Some(kwargs),
-                                        1_048_576 - fallback_token_count as i64,
-                                        move || !flag.is_cancelled(),
-                                    )
-                                    .await;
-                                match response {
-                                    Ok(Some(value)) => {
-                                        let text = Python::attach(|py| {
-                                            value.bind(py).extract::<String>().map_err(|_| {
-                                                PyTypeError::new_err(
-                                                    "fallback llm_translate response must be a string",
-                                                )
+                                let mut prompt = prompt;
+                                let mut attempt = 1;
+                                loop {
+                                    let (args, kwargs) = Python::attach(|py| {
+                                        request_args(py, &prompt, fallback_token_count, false)
+                                    })?;
+                                    let flag = flag.clone();
+                                    let response = pool
+                                        .request(
+                                            "llm_translate",
+                                            if attempt == 1 {
+                                                job_id.clone()
+                                            } else {
+                                                format!("{job_id}:{attempt}")
+                                            },
+                                            args,
+                                            Some(kwargs),
+                                            1_048_576 - fallback_token_count as i64,
+                                            move || !flag.is_cancelled(),
+                                        )
+                                        .await;
+                                    break match response {
+                                        Ok(Some(value)) => {
+                                            let text = Python::attach(|py| {
+                                                value.bind(py).extract::<String>().map_err(|_| {
+                                                    PyTypeError::new_err(
+                                                        "fallback llm_translate response must be a string",
+                                                    )
+                                                })
+                                            })?;
+                                            let check =
+                                                ordinary_stage::check_formulas(&input_for_task, &text);
+                                            // Repeating a symbol can be good style, losing one is not.
+                                            let text = if check.lost.is_empty() {
+                                                text
+                                            } else if attempt < FORMULA_ATTEMPTS {
+                                                attempt += 1;
+                                                prompt = render(&ordinary_stage::formula_reminder(
+                                                    &input_for_task,
+                                                    &check,
+                                                    attempt,
+                                                ));
+                                                continue;
+                                            } else {
+                                                log::warn!(
+                                                    target: LOG_TARGET,
+                                                    "Kept the original of paragraph {}:{}, because its translation lost {:?}",
+                                                    job_for_task.page,
+                                                    job_for_task.paragraph,
+                                                    check.lost
+                                                );
+                                                input_for_task.text.clone()
+                                            };
+                                            p.report(1, None).map_err(|e| e.into_python())?;
+                                            Ok(PoolBOutcome::Done(Some(Output {
+                                                job: job_for_task,
+                                                input: input_for_task,
+                                                text,
+                                                fallback: true,
+                                                fallback_prompt: Some(prompt),
+                                                tracker_kind: indices.0,
+                                                tracker_group: indices.1,
+                                                tracker_index: indices.2,
+                                            })))
+                                        }
+                                        Ok(None) => Ok(PoolBOutcome::Done(None)),
+                                        Err(crate::callbacks::CallbackError::Python(err)) => {
+                                            babeldoc_ir::known_wrong!(
+                                                id = "H1-pool-b-silent",
+                                                stage = "Translation",
+                                                summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
+                                                stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
+                                            );
+                                            Ok(PoolBOutcome::PythonError {
+                                                page: job_for_task.page,
+                                                paragraph: job_for_task.paragraph,
+                                                message: err.to_string(),
                                             })
-                                        })?;
-                                        p.report(1, None).map_err(|e| e.into_python())?;
-                                        Ok(PoolBOutcome::Done(Some(Output {
-                                            job: job_for_task,
-                                            input: input_for_task,
-                                            text,
-                                            fallback: true,
-                                            fallback_prompt: Some(fallback_prompt),
-                                            tracker_kind: indices.0,
-                                            tracker_group: indices.1,
-                                            tracker_index: indices.2,
-                                        })))
-                                    }
-                                    Ok(None) => Ok(PoolBOutcome::Done(None)),
-                                    Err(crate::callbacks::CallbackError::Python(err)) => {
-                                        babeldoc_ir::known_wrong!(
-                                            id = "H1-pool-b-silent",
-                                            stage = "Translation",
-                                            summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
-                                            stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
-                                        );
-                                        Ok(PoolBOutcome::PythonError {
-                                            page: job_for_task.page,
-                                            paragraph: job_for_task.paragraph,
-                                            message: err.to_string(),
-                                        })
-                                    }
-                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
-                                        Err(py_error(error))
-                                    }
+                                        }
+                                        Err(crate::callbacks::CallbackError::Bridge(error)) => {
+                                            Err(py_error(error))
+                                        }
+                                    };
                                 }
                             });
                         }

@@ -426,6 +426,146 @@ pub fn parse_output<R: PlaceholderRegex>(
     Ok((parts, all_full))
 }
 
+/// Formulas that a translation lost, and formulas that it printed more than once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormulaCheck {
+    pub lost: Vec<String>,
+    pub repeated: Vec<String>,
+}
+
+impl FormulaCheck {
+    pub fn is_ok(&self) -> bool {
+        self.lost.is_empty() && self.repeated.is_empty()
+    }
+}
+
+/// Takes formulas and nested tags out of rich text tags. The parser reads a tag as plain text
+/// up to the first end tag, so a formula that the translator moved inside would disappear.
+pub fn flatten_rich_text(input: &TranslateInput, output: &str) -> String {
+    let rich: Vec<&RichInput> = input
+        .placeholders
+        .iter()
+        .filter_map(|p| match p {
+            InputPlaceholder::Rich(rich) => Some(rich),
+            InputPlaceholder::Formula(_) => None,
+        })
+        .collect();
+    let formulas: Vec<&str> = input
+        .placeholders
+        .iter()
+        .filter_map(|p| match p {
+            InputPlaceholder::Formula(formula) => Some(formula.token.as_str()),
+            InputPlaceholder::Rich(_) => None,
+        })
+        .collect();
+    let mut out = String::with_capacity(output.len());
+    let mut open: Vec<&RichInput> = Vec::new();
+    let mut changed = false;
+    let mut rest = output;
+    while let Some(first) = rest.chars().next() {
+        if let Some(tag) = rich.iter().find(|r| rest.starts_with(&r.left)) {
+            if let Some(outer) = open.last() {
+                out.push_str(&outer.right);
+                changed = true;
+            }
+            out.push_str(&tag.left);
+            open.push(tag);
+            rest = &rest[tag.left.len()..];
+        } else if let Some(tag) = open.last().filter(|r| rest.starts_with(&r.right)) {
+            out.push_str(&tag.right);
+            rest = &rest[tag.right.len()..];
+            open.pop();
+            if let Some(outer) = open.last() {
+                out.push_str(&outer.left);
+            }
+        } else if let (Some(tag), Some(token)) = (
+            open.last(),
+            formulas.iter().find(|token| rest.starts_with(**token)),
+        ) {
+            out.push_str(&format!("{}{token}{}", tag.right, tag.left));
+            changed = true;
+            rest = &rest[token.len()..];
+        } else {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    if !changed || !open.is_empty() {
+        return output.to_owned();
+    }
+    for tag in rich {
+        out = out.replace(&format!("{}{}", tag.left, tag.right), "");
+    }
+    out
+}
+
+/// Compares the formula placeholders of a translation with its source. Spaces and letter case
+/// inside a placeholder do not matter, as in the patterns that read the placeholders later.
+pub fn check_formulas(input: &TranslateInput, output: &str) -> FormulaCheck {
+    let plain = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let mut output = plain(&flatten_rich_text(input, output));
+    // What is still inside a tag will not be read as a formula.
+    for placeholder in &input.placeholders {
+        let InputPlaceholder::Rich(rich) = placeholder else {
+            continue;
+        };
+        let (left, right) = (plain(&rich.left), plain(&rich.right));
+        while let Some(start) = output.find(&left) {
+            let Some(length) = output[start..].find(&right) else {
+                break;
+            };
+            output.replace_range(start..start + length + right.len(), "");
+        }
+    }
+    let mut check = FormulaCheck::default();
+    for placeholder in &input.placeholders {
+        let InputPlaceholder::Formula(formula) = placeholder else {
+            continue;
+        };
+        match output.matches(&plain(&formula.token)).count() {
+            0 => check.lost.push(formula.token.clone()),
+            1 => {}
+            _ => check.repeated.push(formula.token.clone()),
+        }
+    }
+    check
+}
+
+/// Tells the translator which placeholders its previous answer got wrong. The text differs in
+/// every attempt, so that a cached answer is not returned again.
+pub fn formula_reminder(input: &TranslateInput, check: &FormulaCheck, attempt: usize) -> String {
+    let tokens = input
+        .placeholders
+        .iter()
+        .filter_map(|p| match p {
+            InputPlaceholder::Formula(formula) => Some(formula.token.as_str()),
+            InputPlaceholder::Rich(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = format!(
+        "## Placeholder check (attempt {attempt})\nThe text contains these placeholders, which stand for formulas: {tokens}\nCopy each of them into the translation exactly once, character by character. Never replace a placeholder by the formula or the words that you expect there.\n"
+    );
+    if !check.lost.is_empty() {
+        text.push_str(&format!(
+            "The previous translation lost: {}\n",
+            check.lost.join(" ")
+        ));
+    }
+    if !check.repeated.is_empty() {
+        text.push_str(&format!(
+            "The previous translation repeated: {}\n",
+            check.repeated.join(" ")
+        ));
+    }
+    text
+}
+
 /// Render the exact glossary table format used by ILTranslator.
 pub fn glossary_block(text: &str, glossaries: &[super::glossary::Glossary]) -> String {
     let active = glossaries
@@ -1296,3 +1436,69 @@ pub fn skip_translation_to_typesetting(
     doc.into_typesetting(pages)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(tokens: &[&str]) -> TranslateInput {
+        TranslateInput {
+            text: tokens.join(" and "),
+            placeholders: tokens
+                .iter()
+                .enumerate()
+                .map(|(i, token)| {
+                    InputPlaceholder::Formula(FormulaInput {
+                        id: i as i64 + 1,
+                        composition_index: i,
+                        token: (*token).into(),
+                        pattern: String::new(),
+                        source_chars: String::new(),
+                        hint_source: true,
+                    })
+                })
+                .collect(),
+            original_tokens: vec![],
+        }
+    }
+
+    #[test]
+    fn takes_formulas_out_of_tags() {
+        let mut input = input(&["{v5}", "{v8}"]);
+        for id in [1, 6] {
+            input.placeholders.push(InputPlaceholder::Rich(RichInput {
+                id,
+                composition_index: 0,
+                left: format!("<style id='{id}'>"),
+                right: "</style>".into(),
+                left_pattern: String::new(),
+                right_pattern: String::new(),
+                source_text: String::new(),
+            }));
+        }
+        let output = "<style id='1'>输入为{v5}<style id='6'> </style>，目标为{v8}。</style>";
+        assert_eq!(
+            flatten_rich_text(&input, output),
+            "<style id='1'>输入为</style>{v5}<style id='6'> </style><style id='1'>，目标为</style>{v8}<style id='1'>。</style>"
+        );
+        assert!(check_formulas(&input, output).is_ok());
+        let plain = "<style id='1'>甲</style>{v5}和{v8}";
+        assert_eq!(flatten_rich_text(&input, plain), plain);
+        let broken = "<style id='1'>甲{v5}乙</style>和{v8}<style id='6'>";
+        assert_eq!(flatten_rich_text(&input, broken), broken);
+        assert_eq!(check_formulas(&input, broken).lost, ["{v5}"]);
+    }
+
+    #[test]
+    fn finds_lost_changed_and_repeated_formulas() {
+        let input = input(&["{v1}", "{v2}", "{v12}"]);
+        assert!(check_formulas(&input, "{v12}，{ V1 } 和 {v2}").is_ok());
+        let check = check_formulas(&input, "{v1} 网格 {k-points}，{v1} 和 {v12}");
+        assert_eq!(check.lost, ["{v2}"]);
+        assert_eq!(check.repeated, ["{v1}"]);
+        let (a, b) = (
+            formula_reminder(&input, &check, 1),
+            formula_reminder(&input, &check, 2),
+        );
+        assert!(a.contains("lost: {v2}") && a.contains("repeated: {v1}") && a != b);
+    }
+}

@@ -675,8 +675,9 @@ pub(crate) fn parse_and_build_llm_output(
         service: regex_service.clone(),
     };
     let mut removed = Vec::new();
+    let flat = stage::flatten_rich_text(input, &text);
     let (parsed, full_match) =
-        stage::parse_output(&mut regex, input, &text, hallucination_ids, &mut removed)?;
+        stage::parse_output(&mut regex, input, &flat, hallucination_ids, &mut removed)?;
     let content = build_translated_paragraph_content(source_content, paragraph_style, parsed)?;
     Ok(BuiltParagraphOutput {
         content,
