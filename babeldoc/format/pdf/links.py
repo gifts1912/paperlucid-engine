@@ -39,12 +39,19 @@ class TextPlaces:
     """Where the text of each page is, before and after. One object for all parts."""
 
     def __init__(self):
-        # Page of the whole document -> [(box in the original, letters, their boxes)]
+        # Page of the whole document -> [(box in the original, letters, their boxes, number)]
         self.paragraphs: dict[int, list] = {}
+        # Page of the whole document -> number of the paragraph -> what it is, such as "title"
+        self.kinds: dict[int, dict[int, str]] = {}
         # Page of the whole document -> [(old box, matrix)] of drawings that moved
         self.drawings: dict[int, list] = {}
         # Page of the whole document -> matrices onto the original and translated half
         self.halves: dict[int, tuple[pymupdf.Matrix, pymupdf.Matrix]] = {}
+
+    def add_kinds(self, first_page, kinds):
+        """Called by the translation, which still knows the layout of the page."""
+        for page, number, kind in kinds:
+            self.kinds.setdefault(first_page + page, {})[number] = kind
 
 
 class _Text:
@@ -428,8 +435,9 @@ def record_paragraphs(places, first_page, pages, turned_back):
                     tuple(pymupdf.Rect(box) * back),
                     letters,
                     [tuple(pymupdf.Rect(b) * back) for b in boxes],
+                    number_in_file,
                 )
-                for box, letters, boxes in paragraphs
+                for box, letters, boxes, number_in_file in paragraphs
             ]
         places.paragraphs[first_page + number] = paragraphs
         places.drawings[first_page + number] = [

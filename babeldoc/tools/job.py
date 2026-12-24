@@ -8,15 +8,18 @@ stops. This works on Windows too, and everything except the model runs on this c
 Request:  {"input": path, "output_dir": path, "work_dir": path, "base_url": url,
            "api_key": key, "model": name, "lang_in": "en", "lang_out": "zh-CN",
            "pages": "1-3" or null, "workers": 30, "ignore_cache": false,
-           "translate_figure_text": false}
+           "translate_figure_text": false, "glossary": path or null}
 Answers:  {"type": "ready"}
           {"type": "progress", "stage": name, "current": n, "total": n, "overall": 0-100}
-          {"type": "finish", "mono": path, "dual": path, "seconds": n, "tokens": n,
+          {"type": "finish", "mono": path, "dual": path, "paragraphs": path or null,
+           "seconds": n, "tokens": n,
            "failed_pages": [n], "kept_pages": [n],
            "small_text": [{"page": n, "scale": 0-1, "text": text}],
            "missing_letters": [{"page": n, "letters": text}]}
           {"type": "error", "code": name, "message": text}
 
+`glossary` is a CSV file in UTF-8 with the columns "source" and "target". `paragraphs` is a
+JSON file with the text and the place of every paragraph, see `format/pdf/paragraphs.py`.
 `failed_pages` has the page number of each paragraph whose request failed; the same request
 again translates only these, because the others are in the cache. `kept_pages` has those that
 keep their original text because every translation lost a formula or other text, or could not
@@ -35,6 +38,7 @@ import multiprocessing as mp
 import os
 import sys
 import threading
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +83,10 @@ def _stop_with_the_caller(pipe: int) -> None:
 def _translate(request: dict, send) -> None:
     import babeldoc.format.pdf.high_level as high_level
     from babeldoc.docvision.doclayout import DocLayoutModel
+    from babeldoc.format.pdf.paragraphs import write_paragraphs
     from babeldoc.format.pdf.translation_config import TranslationConfig
     from babeldoc.format.pdf.translation_config import WatermarkOutputMode
+    from babeldoc.glossary import Glossary
     from babeldoc.translator.translator import OpenAITranslator
     from babeldoc.translator.translator import set_translate_rate_limiter
 
@@ -97,6 +103,7 @@ def _translate(request: dict, send) -> None:
         ignore_cache=bool(request.get("ignore_cache")),
     )
     set_translate_rate_limiter(workers)
+    glossary = request.get("glossary")
     layout = DocLayoutModel.load_onnx()
     config = TranslationConfig(
         input_file=request["input"],
@@ -110,6 +117,7 @@ def _translate(request: dict, send) -> None:
         pool_max_workers=workers,
         doc_layout_model=layout,
         watermark_output_mode=WatermarkOutputMode.NoWatermark,
+        glossaries=[Glossary.from_csv(Path(glossary), lang_out)] if glossary else None,
         translate_figure_text=bool(request.get("translate_figure_text")),
         report_interval=0.3,
     )
@@ -121,10 +129,19 @@ def _translate(request: dict, send) -> None:
             kind = event.get("type")
             if kind == "finish":
                 result = event["translate_result"]
+                paragraphs = None
+                try:
+                    name = Path(request["input"]).stem + ".paragraphs.json"
+                    paragraphs = str(
+                        write_paragraphs(config, Path(request["output_dir"]) / name)
+                    )
+                except Exception:
+                    logger.exception("could not write the paragraphs")
                 send(
                     type="finish",
                     mono=str(result.mono_pdf_path),
                     dual=str(result.dual_pdf_path),
+                    paragraphs=paragraphs,
                     seconds=round(result.total_seconds, 1),
                     tokens=translator.token_count.value,
                     failed_pages=result.failed_paragraph_pages,

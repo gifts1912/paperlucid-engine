@@ -286,6 +286,7 @@ fn pages_and_jobs(
     Vec<Vec<stage::ParagraphFacts>>,
     Vec<ordinary::Job>,
     Vec<usize>,
+    Vec<(u32, u32, String)>,
 )> {
     let mut regex = RegexService {
         service: translator.clone(),
@@ -326,6 +327,21 @@ fn pages_and_jobs(
             region: region.filter(|r| !(translate_figures && *r == regions::Region::Figure)),
         });
     }
+    // What each paragraph is, for `paragraphs.json`.
+    let kinds = jobs
+        .iter()
+        .map(|job| {
+            let page = &document.pages()[job.page];
+            let kind = match pages[job.page][job.paragraph].as_ref()?.region {
+                Some(regions::Region::Table { .. }) => "table",
+                Some(regions::Region::Figure) => "figure",
+                None => job.layout_label.as_deref().unwrap_or_default(),
+            };
+            let id = page.paragraphs()[job.paragraph].id().0;
+            Some((page.page_number().0, id, kind.to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
     let facts = pages
         .into_iter()
         .map(|page| {
@@ -334,7 +350,7 @@ fn pages_and_jobs(
                 .collect()
         })
         .collect();
-    Ok((facts, jobs, page_lengths))
+    Ok((facts, jobs, page_lengths, kinds))
 }
 
 fn role_block(custom_prompt: Option<&str>, lang_out: &str) -> String {
@@ -405,7 +421,7 @@ pub fn process(
         .extract::<bool>()?;
     let translate_figures = config.getattr("translate_figure_text")?.extract::<bool>()?;
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
-    let (facts, mut jobs, page_lengths) = pages_and_jobs(
+    let (facts, mut jobs, page_lengths, kinds) = pages_and_jobs(
         &document,
         &root,
         &translator,
@@ -415,6 +431,9 @@ pub fn process(
         mapper,
         translate_figures,
     )?;
+    config
+        .getattr("text_places")?
+        .call_method1("add_kinds", (config.getattr("part_start_page")?, kinds))?;
     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
         (
             job.debug_id.clone().unwrap_or_default(),

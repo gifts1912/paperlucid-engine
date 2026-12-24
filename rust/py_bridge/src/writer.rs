@@ -257,7 +257,7 @@ fn debug_pdf<F: FileLayer>(
     Ok(())
 }
 /// Where every letter of the paragraphs is, as JSON: `[page, [[box in the source, letters,
-/// their boxes], ...], [[new box, matrix], ...]]`, the last one for the drawings that moved
+/// their boxes, number of the paragraph], ...], [[new box, matrix], ...]]`, the last one for the drawings that moved
 /// with the text. The links are put back with it.
 fn paragraph_letters(ir: &WriterIrDocument) -> String {
     let short = |b: &BoundingBox| [b.x, b.y, b.x2, b.y2].map(|v| (v * 100.0).round() / 100.0);
@@ -305,7 +305,7 @@ fn paragraph_letters(ir: &WriterIrDocument) -> String {
                     }
                 }
             }
-            paragraphs.push(json!([short(source), letters, boxes]));
+            paragraphs.push(json!([short(source), letters, boxes, paragraph.id().0]));
         }
         let moved: Vec<_> = page
             .curves()
