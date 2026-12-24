@@ -1,4 +1,5 @@
 //! Serial formula/style classification over `babeldoc-ir`.
+use super::inline_icons::{self, Letter, MAX_PARTS, Piece, join_parts};
 use super::inline_math;
 use super::styles_and_formulas_config::StylesAndFormulasConfig;
 use super::tree_metrics::*;
@@ -479,6 +480,195 @@ fn font_ids(
         xs.insert(xo.xobj_id().0, ids);
     }
     Ok((page_ids, xs))
+}
+
+/// Turn the small drawings between the words of a line into formulas, see `inline_icons`.
+/// Drawings inside of figures and tables, such as the arrow at a label, stay in their place.
+fn take_inline_icons(
+    layouts: &[babeldoc_ir::ParagraphFinderLayoutRegion],
+    paragraphs: &mut [LocalParagraph],
+    curves: &mut Vec<ParagraphFinderCurve>,
+    forms: &mut Vec<ParagraphFinderFormInstance>,
+) -> Result<(), StageError> {
+    // (middle, box, is a curve, index), from the bottom to the top of the page
+    let mut parts: Vec<(f64, BoundingBox, bool, usize)> = curves
+        .iter()
+        .map(|c| *c.bounding_box())
+        .enumerate()
+        .map(|(i, b)| (b, true, i))
+        .chain(
+            forms
+                .iter()
+                .map(|f| *f.bounding_box())
+                .enumerate()
+                .map(|(i, b)| (b, false, i)),
+        )
+        .map(|(b, is_curve, i)| ((b.y + b.y2) / 2.0, b, is_curve, i))
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (index, map) = LayoutIndex::build(layouts)?;
+    let (mut used_curves, mut used_forms) = (BTreeSet::new(), BTreeSet::new());
+    let mut count = 0;
+    for p in paragraphs {
+        if !p.has_debug_id || *p.source.ocr_state() != babeldoc_ir::ParagraphOcrState::VisibleVector
+        {
+            continue;
+        }
+        let mut out = Vec::with_capacity(p.compositions.len());
+        for comp in std::mem::take(&mut p.compositions) {
+            let LocalComposition::Line {
+                bounding_box: line,
+                characters,
+            } = comp
+            else {
+                out.push(comp);
+                continue;
+            };
+            let size = line.y2 - line.y;
+            let start = parts.partition_point(|p| p.0 < line.y);
+            let near: Vec<_> = parts[start..]
+                .iter()
+                .take_while(|p| p.0 <= line.y2)
+                .filter(|(_, b, is_curve, i)| {
+                    let (scope, used) = if *is_curve {
+                        (curves[*i].scope(), used_curves.contains(i))
+                    } else {
+                        (forms[*i].scope(), used_forms.contains(i))
+                    };
+                    !used
+                        && b.x >= line.x
+                        && b.x <= line.x2 + size
+                        && b.x2 - b.x <= 2.0 * size
+                        && b.y2 - b.y <= 2.0 * size
+                        && scope == p.source.scope()
+                })
+                .collect();
+            let icons = if near.is_empty() || near.len() > MAX_PARTS {
+                Vec::new()
+            } else {
+                join_parts(&near.iter().map(|p| p.1).collect::<Vec<_>>())
+            };
+            let letters: Vec<Letter> = characters
+                .iter()
+                .map(|c| Letter {
+                    bounds: *c.bounding_box(),
+                    space: c.char_unicode_cow().is_none_or(|t| t.trim().is_empty()),
+                })
+                .collect();
+            let mut free = Vec::with_capacity(icons.len());
+            for icon in icons {
+                if !lh::is_curve_in_figure_table_layout_with_threshold(
+                    Some(&icon.0),
+                    &index,
+                    &map,
+                    0.5,
+                )? {
+                    free.push(icon);
+                }
+            }
+            let icons = free;
+            let boxes: Vec<BoundingBox> = icons.iter().map(|i| i.0).collect();
+            let upright = characters.iter().all(|c| !*c.vertical());
+            let Some(pieces) = (!boxes.is_empty() && upright)
+                .then(|| inline_icons::split_line(&letters, &boxes))
+                .flatten()
+            else {
+                out.push(LocalComposition::Line {
+                    bounding_box: line,
+                    characters,
+                });
+                continue;
+            };
+            for piece in pieces {
+                match piece {
+                    Piece::Text(from, to) => {
+                        let text = &characters[from..to];
+                        // The gap for the icon comes with it.
+                        let first = usize::from(
+                            from > 0 && letters[from].space && {
+                                let b = &letters[from].bounds;
+                                boxes.iter().any(|i| b.x < i.x2 && i.x < b.x2)
+                            },
+                        );
+                        if first < text.len() {
+                            out.push(make_local_comp(
+                                text[first..].to_vec(),
+                                false,
+                                None,
+                                false,
+                                Vec::new(),
+                            )?);
+                        }
+                    }
+                    Piece::Icon(own, from, to) => {
+                        let (font, order) =
+                            (&characters[from - 1], characters[from - 1].render_order());
+                        let mut text: Vec<_> = own
+                            .iter()
+                            .map(|i| {
+                                let b = boxes[*i];
+                                ParagraphFinderCharacter::new(
+                                    *font.style(),
+                                    b,
+                                    order.clone(),
+                                    b.x2 - b.x,
+                                    false,
+                                    *font.scale(),
+                                    false,
+                                    None,
+                                    ParagraphFinderCharacterPayload::SyntheticSpace {
+                                        visual_bbox: b,
+                                    },
+                                )
+                            })
+                            .collect();
+                        text.extend(
+                            characters[from..to]
+                                .iter()
+                                .zip(&letters[from..to])
+                                .filter(|(_, l)| !l.space)
+                                .map(|(c, _)| c.clone()),
+                        );
+                        count += 1;
+                        let comp = make_local_comp(
+                            text,
+                            true,
+                            // Never merged with the formulas around it
+                            Some(-count),
+                            true,
+                            vec![FormulaProtectionReason::CornerMark],
+                        )?;
+                        let LocalComposition::Formula(mut formula) = comp else {
+                            unreachable!();
+                        };
+                        for part in own.iter().flat_map(|i| &icons[*i].1) {
+                            let (_, _, is_curve, i) = near[*part];
+                            if *is_curve {
+                                formula.curves.push(curves[*i].clone());
+                                used_curves.insert(*i);
+                            } else {
+                                formula.forms.push(forms[*i].clone());
+                                used_forms.insert(*i);
+                            }
+                        }
+                        out.push(LocalComposition::Formula(formula));
+                    }
+                }
+            }
+        }
+        p.compositions = out;
+    }
+    let mut i = 0;
+    curves.retain(|_| (!used_curves.contains(&i), i += 1).0);
+    let mut i = 0;
+    forms.retain(|_| (!used_forms.contains(&i), i += 1).0);
+    if count > 0 {
+        debug!(target: LOG_TARGET, "{count} icons move with the text");
+    }
+    Ok(())
 }
 
 fn classify(
@@ -1360,6 +1550,7 @@ pub fn process(
         let mut curves = pf_page.curves().clone();
         let mut forms = pf_page.forms().clone();
 
+        take_inline_icons(pf_page.layouts(), &mut local_paras, &mut curves, &mut forms)?;
         classify(&pf_page, document.fonts(), config, &mut local_paras)?;
         comma_formulas(&pf_page, &mut local_paras)?;
         merge_formulas(&mut local_paras)?;
@@ -1465,4 +1656,3 @@ pub fn process(
     document.set_graphic_states(graphic_states);
     Ok(document.into_styles_and_formulas(sf_pages))
 }
-

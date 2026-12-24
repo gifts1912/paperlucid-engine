@@ -41,6 +41,8 @@ class TextPlaces:
     def __init__(self):
         # Page of the whole document -> [(box in the original, letters, their boxes)]
         self.paragraphs: dict[int, list] = {}
+        # Page of the whole document -> [(old box, matrix)] of drawings that moved
+        self.drawings: dict[int, list] = {}
         # Page of the whole document -> matrices onto the original and translated half
         self.halves: dict[int, tuple[pymupdf.Matrix, pymupdf.Matrix]] = {}
 
@@ -276,6 +278,15 @@ def _targets(doc):
     return out
 
 
+def _moved(box, drawings):
+    """A link on an icon goes where the icon went, see `inline_icons.rs`."""
+    middle = ((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+    for old, matrix in drawings:
+        if old.x0 - 2 < middle[0] < old.x1 + 2 and old.y0 - 2 < middle[1] < old.y1 + 2:
+            return box * matrix
+    return box
+
+
 def _covered(source, box):
     """The words in the box, not the edges of the lines above and below that reach into it."""
     runs = []
@@ -290,7 +301,7 @@ def _covered(source, box):
     return max(runs, key=lambda r: r[2], default=(None,))[:2]
 
 
-def _translated(page, links, paragraphs, finished=None):
+def _translated(page, links, paragraphs, drawings=(), finished=None):
     """The links of one page, moved to the words of the translation."""
     if not links:
         return []
@@ -315,8 +326,8 @@ def _translated(page, links, paragraphs, finished=None):
             if len(words) == 2:
                 places.append((n, *words))
         if not places:
-            # Not translated, or a picture, so it is still in its place.
-            out.append((box, goal))
+            # Not translated, or a picture
+            out.append((_moved(box, drawings), goal))
             continue
         last = jobs[-1] if jobs else None
         # A link that runs over two lines, or over the author and the year, has several boxes.
@@ -408,15 +419,23 @@ def halves(original, translated, rotation, translated_first):
 
 def record_paragraphs(places, first_page, pages, turned_back):
     """Keep what the writer reports. `turned_back`: page -> matrix, for sideways pages."""
-    for number, paragraphs in json.loads(pages):
-        matrix = turned_back.get(number)
-        if matrix:
-            matrix = pymupdf.Matrix(*matrix)
+    same = (1, 0, 0, 1, 0, 0)
+    for number, paragraphs, drawings in json.loads(pages):
+        back = pymupdf.Matrix(*turned_back.get(number, same))
+        if number in turned_back:
             paragraphs = [
-                (tuple(pymupdf.Rect(box) * matrix), letters, [tuple(pymupdf.Rect(b) * matrix) for b in boxes])
+                (
+                    tuple(pymupdf.Rect(box) * back),
+                    letters,
+                    [tuple(pymupdf.Rect(b) * back) for b in boxes],
+                )
                 for box, letters, boxes in paragraphs
-            ]  # fmt: skip
+            ]
         places.paragraphs[first_page + number] = paragraphs
+        places.drawings[first_page + number] = [
+            (pymupdf.Rect(box) * ~matrix * back, ~back * matrix * back)
+            for box, matrix in ((b, pymupdf.Matrix(*m)) for b, m in drawings)
+        ]
 
 
 def restore_links(config, result) -> None:
@@ -439,6 +458,7 @@ def restore_links(config, result) -> None:
                     _plain(original[n]),
                     links.get(n),
                     places.paragraphs.get(n, ()),
+                    places.drawings.get(n, ()),
                     done and _plain(done[i]),
                 )
         same = pymupdf.Matrix(1, 0, 0, 1, 0, 0)

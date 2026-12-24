@@ -257,7 +257,8 @@ fn debug_pdf<F: FileLayer>(
     Ok(())
 }
 /// Where every letter of the paragraphs is, as JSON: `[page, [[box in the source, letters,
-/// their boxes], ...]]`. The links are put back with it.
+/// their boxes], ...], [[new box, matrix], ...]]`, the last one for the drawings that moved
+/// with the text. The links are put back with it.
 fn paragraph_letters(ir: &WriterIrDocument) -> String {
     let short = |b: &BoundingBox| [b.x, b.y, b.x2, b.y2].map(|v| (v * 100.0).round() / 100.0);
     let decoded = |decode: &UnicodeDecodeStatus| match decode {
@@ -306,7 +307,18 @@ fn paragraph_letters(ir: &WriterIrDocument) -> String {
             }
             paragraphs.push(json!([short(source), letters, boxes]));
         }
-        pages.push(json!([page.page_number().0, paragraphs]));
+        let moved: Vec<_> = page
+            .curves()
+            .iter()
+            .map(|c| (c.bounding_box(), c.relocation_transform()))
+            .chain(
+                page.forms()
+                    .iter()
+                    .map(|f| (f.bounding_box(), f.relocation_transform())),
+            )
+            .filter_map(|(b, m)| m.map(|m| json!([short(b), m])))
+            .collect();
+        pages.push(json!([page.page_number().0, paragraphs, moved]));
     }
     Value::from(pages).to_string()
 }
@@ -542,4 +554,3 @@ pub fn process(
         )
     })
 }
-
