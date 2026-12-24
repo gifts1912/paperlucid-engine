@@ -2,14 +2,17 @@ use crate::callbacks::{CancelFlag, ProgressError, ProgressRun, PythonProgress};
 use crate::font_mapper::FontMapperHandle;
 use babeldoc_ir::{
     AddDebugInformationIrDocument, LayoutParserIrDocument, ParagraphFinderIrDocument,
-    StylesAndFormulasIrDocument, TranslationIrDocument, TypesettingIrDocument,
+    ParagraphTranslationOutcome, ParagraphTypesettingOutcome, PassthroughReason, StylesAndFormulasIrDocument, TranslationFailureKind, TranslationIrDocument,
+    TypesettingIrDocument,
 };
 use babeldoc_pipeline_stages::font_mapper::SourceFontStyle;
 use babeldoc_pipeline_stages::stages::paragraph_finder_inputs::{
     ParagraphFinderConfig, ParagraphFinderInputs, RandomDebugIdSource,
 };
 use babeldoc_pipeline_stages::stages::styles_and_formulas_config::StylesAndFormulasConfig;
-use babeldoc_pipeline_stages::stages::typesetting::Typesetting;
+use babeldoc_pipeline_stages::stages::typesetting::{
+    LayoutNote, Typesetting, layout_note, letters_without_font, without_placeholders,
+};
 use babeldoc_pipeline_stages::{StageContext, StageError};
 use pyo3::prelude::*;
 use serde_json::Value;
@@ -263,6 +266,54 @@ fn run_typesetting_stage(
     let next = finish_pattern_stage(&progress, result, None)?;
     run.close()?;
     Ok(next)
+}
+
+/// Tells the configuration which paragraphs are hard to read or show their original text, and
+/// which letters no font can print.
+pub fn report_layout(
+    config: &Bound<'_, PyAny>,
+    document: &TypesettingIrDocument,
+    mapper: &FontMapperHandle,
+) -> PyResult<()> {
+    let start_page = config.getattr("part_start_page")?.extract::<u32>()?;
+    let mut kept = Vec::new();
+    let mut small = Vec::new();
+    let mut missing = Vec::new();
+    for page in document.pages() {
+        let number = start_page + page.page_number().0 + 1;
+        for paragraph in page.paragraphs() {
+            let outcome = paragraph.typesetting_outcome();
+            let text = || without_placeholders(paragraph.unicode().as_deref().unwrap_or(""));
+            if matches!(
+                paragraph.translation_outcome(),
+                ParagraphTranslationOutcome::Passthrough {
+                    reason: PassthroughReason::Failed {
+                        failure: TranslationFailureKind::EmptyResponse { .. },
+                    },
+                    ..
+                }
+            ) {
+                kept.push(number);
+            }
+            match layout_note(outcome) {
+                Some(LayoutNote::Kept) => kept.push(number),
+                Some(LayoutNote::Small { scale }) => {
+                    small.push((number, scale, text().chars().take(80).collect::<String>()));
+                }
+                None => {}
+            }
+            if matches!(outcome, ParagraphTypesettingOutcome::Fitted { .. }) {
+                let letters = letters_without_font(&mapper.mapper, &text());
+                if !letters.is_empty() {
+                    missing.push((number, letters));
+                }
+            }
+        }
+    }
+    config
+        .getattr("untranslated")?
+        .call_method1("add_layout", (kept, small, missing))?;
+    Ok(())
 }
 
 pub fn typesetting(

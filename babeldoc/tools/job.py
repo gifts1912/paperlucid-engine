@@ -11,12 +11,16 @@ Request:  {"input": path, "output_dir": path, "work_dir": path, "base_url": url,
 Answers:  {"type": "ready"}
           {"type": "progress", "stage": name, "current": n, "total": n, "overall": 0-100}
           {"type": "finish", "mono": path, "dual": path, "seconds": n, "tokens": n,
-           "failed_pages": [n], "kept_pages": [n]}
+           "failed_pages": [n], "kept_pages": [n],
+           "small_text": [{"page": n, "scale": 0-1, "text": text}],
+           "missing_letters": [{"page": n, "letters": text}]}
           {"type": "error", "code": name, "message": text}
 
 `failed_pages` has the page number of each paragraph whose request failed; the same request
 again translates only these, because the others are in the cache. `kept_pages` has those that
-keep their original text because every translation lost a formula. When requests failed for
+keep their original text because every translation lost a formula or other text, or could not
+be printed. `small_text` has the paragraphs with less than 70 percent of their font size, and
+`missing_letters` the letters of the translation that no font has. When requests failed for
 more than a tenth of the text, the answer is the error "TranslationFailedError" and there is
 no PDF.
 """
@@ -123,6 +127,14 @@ def _translate(request: dict, send) -> None:
                     tokens=translator.token_count.value,
                     failed_pages=result.failed_paragraph_pages,
                     kept_pages=result.kept_paragraph_pages,
+                    small_text=[
+                        {"page": page, "scale": round(scale, 2), "text": text}
+                        for page, scale, text in result.small_text
+                    ],
+                    missing_letters=[
+                        {"page": page, "letters": letters}
+                        for page, letters in result.missing_letters
+                    ],
                 )
                 return
             if kind == "error":

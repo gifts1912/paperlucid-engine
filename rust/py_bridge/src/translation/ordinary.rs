@@ -659,7 +659,7 @@ pub(crate) struct BuiltParagraphOutput {
 }
 
 pub(crate) fn response_matches_input(response: &str, input: &str) -> bool {
-    stage::normalize_response_punctuation(response) == stage::normalize_response_punctuation(input)
+    stage::same_words(response, input)
 }
 
 pub(crate) fn parse_and_build_llm_output(

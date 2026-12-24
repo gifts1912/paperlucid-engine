@@ -48,7 +48,7 @@ class OcrModeSnapshot:
 
 
 class UntranslatedText:
-    """The paragraphs that show their original text after the translation.
+    """The paragraphs that show their original text after the translation, or are hard to read.
 
     One object for the whole document, also when it is translated in parts.
     """
@@ -58,9 +58,27 @@ class UntranslatedText:
         self.requested_chars = 0
         self.failed_chars = 0
         # Page numbers, one for each paragraph: its request failed, or every
-        # translation of it lost a formula.
+        # translation of it lost something or could not be printed.
         self.failed_pages: list[int] = []
         self.kept_pages: list[int] = []
+        # Paragraphs with less than 70 percent of their font size: page, scale, text
+        self.small_text: list[tuple[int, float, str]] = []
+        # Letters that are missing in the translation, because no font has them: page, letters
+        self.missing_letters: list[tuple[int, str]] = []
+
+    def add_layout(
+        self,
+        kept_pages: list[int],
+        small_text: list[tuple[int, float, str]],
+        missing_letters: list[tuple[int, str]],
+    ):
+        """Called when the translated text has been placed on the pages."""
+        with self._lock:
+            self.kept_pages.extend(kept_pages)
+            self.small_text.extend(small_text)
+            self.missing_letters.extend(missing_letters)
+        for page, letters in missing_letters:
+            logger.warning("No font has these letters on page %s: %s", page, letters)
 
     def add(
         self,
@@ -759,6 +777,10 @@ class TranslateResult:
         # Page numbers, one for each paragraph that still shows its original text
         self.failed_paragraph_pages: list[int] = []
         self.kept_paragraph_pages: list[int] = []
+        # Page, share of the original font size, and the start of the text
+        self.small_text: list[tuple[int, float, str]] = []
+        # Page, and the letters that no font has
+        self.missing_letters: list[tuple[int, str]] = []
 
     def __str__(self):
         """Return a human-readable string representation of the translation result."""
@@ -805,6 +827,18 @@ class TranslateResult:
             result.append(
                 f"\tNot translated: {len(self.failed_paragraph_pages)} paragraphs, "
                 f"on pages {sorted(set(self.failed_paragraph_pages))}"
+            )
+
+        if self.kept_paragraph_pages:
+            result.append(
+                f"\tOriginal text kept: {len(self.kept_paragraph_pages)} paragraphs, "
+                f"on pages {sorted(set(self.kept_paragraph_pages))}"
+            )
+
+        if self.small_text:
+            result.append(
+                f"\tSmall letters: {len(self.small_text)} paragraphs, "
+                f"on pages {sorted({page for page, _, _ in self.small_text})}"
             )
 
         if hasattr(self, "peak_memory_usage") and self.peak_memory_usage:

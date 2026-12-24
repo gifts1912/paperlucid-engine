@@ -919,7 +919,7 @@ pub fn process(
                             .filter(|(index, _)| *index == pos)
                             .map(|(_, text)| text.clone())
                             .collect::<Vec<_>>();
-                        // A paragraph that lost a formula is translated again on its own.
+                        // A paragraph that lost a formula or other text is translated again on its own.
                         let formula_check = matching_outputs
                             .iter()
                             .map(|text| ordinary_stage::check_formulas(&input, text))
@@ -933,8 +933,8 @@ pub fn process(
                             if let Some(last) = slot.llm_translate_trackers.last_mut() {
                                 last.has_error = true;
                                 last.error_message = format!(
-                                    "Formulas lost: {:?}, repeated: {:?}, fallback.",
-                                    check.lost, check.repeated
+                                    "Formulas lost: {:?}, repeated: {:?}, too short: {}, fallback.",
+                                    check.lost, check.repeated, check.short
                                 );
                                 last.fallback_to_translate = true;
                             }
@@ -1049,8 +1049,7 @@ pub fn process(
                                             })?;
                                             let check =
                                                 ordinary_stage::check_formulas(&input_for_task, &text);
-                                            // Repeating a symbol can be good style, losing one is not.
-                                            let text = if check.lost.is_empty() {
+                                            let text = if check.is_complete() {
                                                 text
                                             } else if attempt < FORMULA_ATTEMPTS {
                                                 attempt += 1;
@@ -1063,7 +1062,7 @@ pub fn process(
                                             } else {
                                                 log::warn!(
                                                     target: LOG_TARGET,
-                                                    "Kept the original of paragraph {}:{}, because its translation lost {:?}",
+                                                    "Kept the original of paragraph {}:{}, because its translation lost {:?} or other text",
                                                     job_for_task.page,
                                                     job_for_task.paragraph,
                                                     check.lost
@@ -1076,7 +1075,7 @@ pub fn process(
                                                 input: input_for_task,
                                                 text,
                                                 fallback: true,
-                                                kept_original: !check.lost.is_empty(),
+                                                kept_original: !check.is_complete(),
                                                 fallback_prompt: Some(prompt),
                                                 tracker_kind: indices.0,
                                                 tracker_group: indices.1,

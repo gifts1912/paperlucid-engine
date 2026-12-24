@@ -719,6 +719,7 @@ impl PipelineSession {
             })?
         };
 
+        crate::production_stages::report_layout(config, &ts_doc, &mapper)?;
         writer_cfg.ocr_workaround = ocr_workaround;
         if debug {
             dump_at(&ts_doc, &paths, "typesetting")?;

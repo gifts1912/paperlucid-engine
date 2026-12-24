@@ -801,6 +801,8 @@ def do_translate(
         untranslated = translation_config.untranslated
         result.failed_paragraph_pages = sorted(untranslated.failed_pages)
         result.kept_paragraph_pages = sorted(untranslated.kept_pages)
+        result.small_text = sorted(untranslated.small_text)
+        result.missing_letters = sorted(untranslated.missing_letters)
         result.original_pdf_path = translation_config.input_file
         result.peak_memory_usage = peak_memory_usage
 

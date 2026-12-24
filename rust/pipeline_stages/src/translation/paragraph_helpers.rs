@@ -126,23 +126,11 @@ pub fn is_pure_numeric_translation_paragraph(paragraph: &TranslationParagraph) -
     is_pure_numeric_text(text)
 }
 
+/// Numbers and signs without a letter, such as "12 (5%)" in a table. There is nothing to
+/// translate, and a translator would widen the brackets.
 pub fn is_pure_numeric_text(text: &str) -> bool {
     let text = trim_python_whitespace(text);
-    if text.is_empty() {
-        return false;
-    }
-    let text = text.strip_prefix('-').unwrap_or(text);
-    if text.is_empty() {
-        return false;
-    }
-    let mut parts = text.split('.');
-    let integer = parts.next().unwrap_or_default();
-    let fraction = parts.next();
-    parts.next().is_none()
-        && !integer.is_empty()
-        && integer.chars().all(is_decimal_digit)
-        && fraction
-            .is_none_or(|fraction| !fraction.is_empty() && fraction.chars().all(is_decimal_digit))
+    text.chars().any(is_decimal_digit) && !text.chars().any(char::is_alphabetic)
 }
 
 pub fn is_placeholder_only_paragraph(paragraph: &StylesAndFormulasParagraph) -> bool {

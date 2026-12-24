@@ -426,17 +426,69 @@ pub fn parse_output<R: PlaceholderRegex>(
     Ok((parts, all_full))
 }
 
+/// Whether a translation has the words of its source. Names and codes often come back with
+/// other brackets and commas only, which are wider and would need smaller letters.
+pub fn same_words(translation: &str, source: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let plain = |text: &str| -> String {
+        normalize_response_punctuation(text)
+            .nfkc()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| match c {
+                '、' => ',',
+                '。' => '.',
+                other => other,
+            })
+            .collect()
+    };
+    plain(translation) == plain(source)
+}
+
 /// Formulas that a translation lost, and formulas that it printed more than once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormulaCheck {
     pub lost: Vec<String>,
     pub repeated: Vec<String>,
+    /// The translation is so short that a part of the text must be missing.
+    pub short: bool,
 }
 
 impl FormulaCheck {
     pub fn is_ok(&self) -> bool {
-        self.lost.is_empty() && self.repeated.is_empty()
+        self.is_complete() && self.repeated.is_empty()
     }
+
+    /// Nothing is missing. Repeating a symbol can be good style, losing one is not.
+    pub fn is_complete(&self) -> bool {
+        self.lost.is_empty() && !self.short
+    }
+}
+
+/// Whether a translation is so short that a part of the text must be missing. In 1500 long
+/// paragraphs from ten papers, the lowest share of a good translation was 0.59.
+fn is_too_short(input: &TranslateInput, output: &str) -> bool {
+    let count = |text: &str| -> (usize, usize) {
+        let mut text = text.to_owned();
+        for placeholder in &input.placeholders {
+            match placeholder {
+                InputPlaceholder::Formula(formula) => text = text.replace(&formula.token, " "),
+                InputPlaceholder::Rich(rich) => {
+                    text = text.replace(&rich.left, " ").replace(&rich.right, " ");
+                }
+            }
+        }
+        let latin = |c: char| c.is_alphabetic() && c < '\u{250}';
+        let words = text.split(|c| !latin(c)).filter(|w| w.chars().count() > 1);
+        let others = text.chars().filter(|&c| c.is_alphabetic() && !latin(c));
+        (words.count(), others.count())
+    };
+    let (words, others) = count(&input.text);
+    // Text in another script, and short text such as a heading, has no usual length.
+    if words < 20 || others > words {
+        return false;
+    }
+    let (kept, translated) = count(output);
+    (kept as f64 + translated as f64 / 1.7) < words as f64 * 0.45
 }
 
 /// Takes formulas and nested tags out of rich text tags. The parser reads a tag as plain text
@@ -501,14 +553,14 @@ pub fn flatten_rich_text(input: &TranslateInput, output: &str) -> String {
 
 /// Compares the formula placeholders of a translation with its source. Spaces and letter case
 /// inside a placeholder do not matter, as in the patterns that read the placeholders later.
-pub fn check_formulas(input: &TranslateInput, output: &str) -> FormulaCheck {
+pub fn check_formulas(input: &TranslateInput, translation: &str) -> FormulaCheck {
     let plain = |text: &str| -> String {
         text.chars()
             .filter(|c| !c.is_whitespace())
             .flat_map(char::to_lowercase)
             .collect()
     };
-    let mut output = plain(&flatten_rich_text(input, output));
+    let mut output = plain(&flatten_rich_text(input, translation));
     // What is still inside a tag will not be read as a formula.
     for placeholder in &input.placeholders {
         let InputPlaceholder::Rich(rich) = placeholder else {
@@ -522,7 +574,10 @@ pub fn check_formulas(input: &TranslateInput, output: &str) -> FormulaCheck {
             output.replace_range(start..start + length + right.len(), "");
         }
     }
-    let mut check = FormulaCheck::default();
+    let mut check = FormulaCheck {
+        short: is_too_short(input, translation),
+        ..FormulaCheck::default()
+    };
     for placeholder in &input.placeholders {
         let InputPlaceholder::Formula(formula) = placeholder else {
             continue;
@@ -548,9 +603,18 @@ pub fn formula_reminder(input: &TranslateInput, check: &FormulaCheck, attempt: u
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let mut text = format!(
-        "## Placeholder check (attempt {attempt})\nThe text contains these placeholders, which stand for formulas: {tokens}\nCopy each of them into the translation exactly once, character by character. Never replace a placeholder by the formula or the words that you expect there.\n"
-    );
+    let mut text = if tokens.is_empty() {
+        format!("## Completeness check (attempt {attempt})\n")
+    } else {
+        format!(
+            "## Placeholder check (attempt {attempt})\nThe text contains these placeholders, which stand for formulas: {tokens}\nCopy each of them into the translation exactly once, character by character. Never replace a placeholder by the formula or the words that you expect there.\n"
+        )
+    };
+    if check.short {
+        text.push_str(
+            "The previous translation left out a part of the text. Translate every sentence from the first word to the last.\n",
+        );
+    }
     if !check.lost.is_empty() {
         text.push_str(&format!(
             "The previous translation lost: {}\n",
@@ -1486,6 +1550,29 @@ mod tests {
         let broken = "<style id='1'>甲{v5}乙</style>和{v8}<style id='6'>";
         assert_eq!(flatten_rich_text(&input, broken), broken);
         assert_eq!(check_formulas(&input, broken).lost, ["{v5}"]);
+    }
+
+    #[test]
+    fn sees_that_only_the_punctuation_changed() {
+        assert!(same_words("（Mean-768）", "(Mean-768)"));
+        assert!(same_words("bicg16、gemver16，{v1}", "bicg16, gemver16, {v1}"));
+        assert!(!same_words("均值 (768)", "Mean (768)"));
+        assert!(!same_words("a 1", "a 2"));
+    }
+
+    #[test]
+    fn finds_translations_that_left_out_text() {
+        let mut input = input(&["{v1}"]);
+        input.text = "We study the regret of online learners {v1} on curved spaces with many agents. Each agent keeps its own data and only talks to its neighbors, so the network slows them down.".into();
+        let full = "我们研究弯曲空间上多智能体在线学习者的遗憾{v1}。每个智能体保留自己的数据，只与邻居通信，因此网络会拖慢它们。";
+        assert!(check_formulas(&input, full).is_ok());
+        let check = check_formulas(&input, "我们研究在线学习者的遗憾{v1}。");
+        assert!(check.short && check.lost.is_empty() && !check.is_complete());
+        assert!(formula_reminder(&input, &check, 1).contains("left out"));
+        assert!(check_formulas(&input, "").short);
+        assert!(check_formulas(&input, &input.text.clone()).is_ok());
+        input.text = "Results of the main trial".into();
+        assert!(!check_formulas(&input, "结果").short);
     }
 
     #[test]

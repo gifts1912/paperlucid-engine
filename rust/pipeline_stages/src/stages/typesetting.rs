@@ -18,6 +18,7 @@ use babeldoc_ir::{
 };
 use log::{error, warn};
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -959,6 +960,97 @@ fn relocate_form(
     }
 }
 
+/// Where a line or a box of the page stops text that grows downwards or to the right: at the
+/// start of the drawing, or at the end of a box around the text.
+fn edge_of_drawing(text: &BoundingBox, drawing: &BoundingBox, bottom: bool) -> Option<f64> {
+    let (t, d) = (text, drawing);
+    let beside = d.y2 > t.y + 1. && d.y < t.y2 - 1.;
+    let above_or_below = d.x2 > t.x + 1. && d.x < t.x2 - 1.;
+    let around = d.x <= t.x + 1. && d.x2 >= t.x2 - 1. && d.y <= t.y + 1. && d.y2 >= t.y2 - 1.;
+    match (bottom, around) {
+        (true, true) => Some(d.y),
+        (true, false) => (above_or_below && d.y2 <= t.y + 1.).then_some(d.y2),
+        (false, true) => Some(d.x2),
+        (false, false) => (beside && d.x >= t.x2 - 1.).then_some(d.x),
+    }
+}
+
+/// The font size of most letters, before scaling.
+fn usual_font_size(units: &[TypesettingUnit]) -> f64 {
+    let sizes: Vec<f64> = units
+        .iter()
+        .filter_map(|u| {
+            u.font_size
+                .or_else(|| u.character.as_ref().and_then(|c| c.pdf_style.font_size))
+        })
+        .filter(|size| *size > 0.)
+        .collect();
+    mode(&sizes).unwrap_or(0.)
+}
+
+/// What a reader should know about a finished paragraph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayoutNote {
+    /// The translation is printed with less than 70 percent of the original font size.
+    Small { scale: f64 },
+    /// The translation could not be printed, so the original text is still there.
+    Kept,
+}
+
+/// The letter with its font. Translators sometimes write a rare variant of a letter that no font
+/// has, such as U+F9C1 for U+7642; its usual form is printed then.
+fn printable_letters(
+    mapper: &FontMapper,
+    style: SourceFontStyle,
+    ch: char,
+) -> Vec<(char, Arc<FontFace>)> {
+    if let Some(font) = mapper.map(style, ch) {
+        return vec![(ch, font)];
+    }
+    std::iter::once(ch)
+        .nfkc()
+        .map(|usual| Some((usual, mapper.map(style, usual)?)))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
+/// The letters of a text that cannot be printed.
+pub fn letters_without_font(mapper: &FontMapper, text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && printable_letters(mapper, SourceFontStyle::default(), c).is_empty()
+        })
+        .collect()
+}
+
+/// The text of a translation as a reader sees it, with "…" for each formula.
+pub fn without_placeholders(text: &str) -> String {
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"</?style[^>]*>").expect("literal style tag regex")
+    });
+    static FORMULA: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{v\d+\}").expect("literal formula regex")
+    });
+    FORMULA
+        .replace_all(&TAG.replace_all(text, ""), "…")
+        .into_owned()
+}
+
+pub fn layout_note(outcome: &ParagraphTypesettingOutcome) -> Option<LayoutNote> {
+    match outcome {
+        ParagraphTypesettingOutcome::PassthroughPreserved => None,
+        ParagraphTypesettingOutcome::Fitted { scale, .. } => {
+            (*scale < 0.695).then_some(LayoutNote::Small { scale: *scale })
+        }
+        ParagraphTypesettingOutcome::MissingBoxFallback { .. }
+        | ParagraphTypesettingOutcome::ExhaustedNoFit { .. }
+        | ParagraphTypesettingOutcome::PartialRenderFailed { .. }
+        | ParagraphTypesettingOutcome::MissingStyleSkipped => Some(LayoutNote::Kept),
+    }
+}
+
 fn is_filled(kind: &CurveKind) -> bool {
     match kind {
         CurveKind::Path {
@@ -1232,7 +1324,8 @@ impl Typesetting {
         };
         let mut out = Vec::new();
         for ch in unicode.chars().filter(|c| *c != '\n') {
-            if let Some(font) = self.mapper.map(sf, ch) {
+            // A letter that no font has is left out here, and `letters_without_font` reports it.
+            for (ch, font) in printable_letters(&self.mapper, sf, ch) {
                 out.push(TypesettingUnit::from_unicode(
                     ch.to_string(),
                     font,
@@ -1241,13 +1334,6 @@ impl Typesetting {
                     scope.clone(),
                     debug_info,
                 ));
-            } else {
-                babeldoc_ir::known_wrong!(
-                    id = "H12",
-                    stage = "Typesetting",
-                    summary = "Silently drops translated characters whose glyph lookup via FontMapper::map returns None",
-                    stage2_note = "Record or fall back missing target glyphs explicitly in M4",
-                );
             }
         }
         Ok(out)
@@ -1492,6 +1578,12 @@ impl Typesetting {
         for c in page.curves() {
             if matches!(c.kind(), CurveKind::TurnedGlyph { .. }) {
                 boxes.push(*c.bounding_box());
+            } else if let Some(edge) = edge_of_drawing(b, c.bounding_box(), bottom) {
+                limit = if bottom {
+                    limit.max(edge)
+                } else {
+                    limit.min(edge)
+                };
             }
         }
         let (cx, cy, cx2, cy2) = (b.x, b.y, b.x2, b.y2);
@@ -1531,14 +1623,26 @@ impl Typesetting {
         // Two lines of Chinese do not fit where two lines of English were. In a list item or
         // another short paragraph, closer lines read better than smaller letters.
         let closer = (self.is_cjk && b.y2 - b.y < 45.).then_some(1.3);
-        let mut expand = 0;
+        // A label or a cell of a table. When the space beside it is free, using it is better
+        // than smaller letters.
+        let one_line = b.y2 - b.y < usual_font_size(units) * 1.8;
+        let right = b.x2;
+        let (mut tried_below, mut tried_beside) = (false, false);
         while scale >= 0.1 {
             let mut attempt = self.layout(units, &b, scale, skip, first_line_indent, english);
             if let (Some(closer), Ok((_, false))) = (closer, &attempt) {
                 attempt = self.layout(units, &b, scale, closer, first_line_indent, english);
             }
-            if let Ok((placed, fit)) = attempt {
+            if let Ok((mut placed, fit)) = attempt {
                 if fit {
+                    if b.x2 > right {
+                        // Leave the space that the text does not need to others.
+                        let mut end = right;
+                        for unit in &mut placed {
+                            end = end.max(unit.box_value()?.x2);
+                        }
+                        b.x2 = b.x2.min(end);
+                    }
                     let mut failed = false;
                     let mut out_chars = Vec::new();
                     let mut out_curves = Vec::new();
@@ -1584,31 +1688,26 @@ impl Typesetting {
                 return Ok((scale, Vec::new(), false));
             }
             scale -= if scale > 0.6 { 0.05 } else { 0.1 };
-            if scale < 0.7 {
-                let mut expanded = false;
-                if expand == 0 {
-                    let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
-                    if y < b.y {
-                        b.y = y;
-                        *expanded_box = true;
-                        expanded = true;
-                    }
-                    expand = 1;
-                } else if expand == 1 {
-                    let x = self.conflict(&b, page, exclude_para_idx, false) - 5.;
-                    if x > b.x2 {
-                        b.x2 = x;
-                        *expanded_box = true;
-                        expanded = true;
-                    }
-                    expand = 2;
+            let mut expanded = false;
+            if scale < 0.7 && !tried_below && (tried_beside || !one_line) {
+                tried_below = true;
+                let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
+                if y < b.y {
+                    b.y = y;
+                    expanded = true;
                 }
-                if expanded {
-                    continue;
+            }
+            if !expanded && !tried_beside && scale < if one_line { 0.9 } else { 0.7 } {
+                tried_beside = true;
+                let x = self.conflict(&b, page, exclude_para_idx, false) - 5.;
+                if x > b.x2 {
+                    b.x2 = x;
+                    expanded = true;
                 }
-                if expand < 2 {
-                    scale = 1.;
-                }
+            }
+            if expanded {
+                *expanded_box = true;
+                scale = initial;
             }
         }
         if english {
@@ -1660,7 +1759,8 @@ impl Typesetting {
         }
 
         let initial = page.paragraphs()[index].optimal_scale().unwrap_or(1.);
-        if !has_translated_unicode_unit(&prepared.units) {
+        // Printing only the pieces that have a style would lose the others.
+        if prepared.missing_style_skipped || !has_translated_unicode_unit(&prepared.units) {
             Self::restore_source_content(page, index, prepared);
             page.paragraphs_mut()[index].set_typesetting_outcome(
                 if prepared.missing_style_skipped {
@@ -2463,6 +2563,35 @@ fn mode(values: &[f64]) -> Result<f64, StageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_grows_up_to_the_lines_and_boxes_around_it() {
+        let b = |x, y, x2, y2| BoundingBox { x, y, x2, y2 };
+        let text = b(100., 50., 130., 58.);
+        let cell = b(95., 45., 200., 62.);
+        assert_eq!(edge_of_drawing(&text, &cell, false), Some(200.));
+        assert_eq!(edge_of_drawing(&text, &cell, true), Some(45.));
+        let (column_line, row_line) = (b(160., 0., 160.5, 300.), b(40., 46., 500., 46.5));
+        assert_eq!(edge_of_drawing(&text, &column_line, false), Some(160.));
+        assert_eq!(edge_of_drawing(&text, &column_line, true), None);
+        assert_eq!(edge_of_drawing(&text, &row_line, false), None);
+        assert_eq!(edge_of_drawing(&text, &row_line, true), Some(46.5));
+        assert_eq!(edge_of_drawing(&text, &b(20., 0., 60., 300.), false), None);
+    }
+
+    #[test]
+    fn notes_small_and_kept_paragraphs() {
+        let fitted = |scale| ParagraphTypesettingOutcome::Fitted {
+            scale,
+            expanded_box: false,
+        };
+        let text = "<style id='1'>均值</style>为{v3}";
+        assert_eq!(without_placeholders(text), "均值为…");
+        assert_eq!(layout_note(&fitted(0.7)), None);
+        assert_eq!(layout_note(&fitted(0.65)), Some(LayoutNote::Small { scale: 0.65 }));
+        let lost = ParagraphTypesettingOutcome::ExhaustedNoFit { fallback_scale: 0.1 };
+        assert_eq!(layout_note(&lost), Some(LayoutNote::Kept));
+    }
 
     fn at(x: f64, x2: f64) -> BoundingBox {
         BoundingBox {
