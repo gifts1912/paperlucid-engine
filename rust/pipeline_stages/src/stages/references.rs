@@ -39,6 +39,8 @@ pub struct Candidate {
     pub page: usize,
     pub label: String,
     pub lines: Vec<String>,
+    /// Left, bottom, right, top.
+    pub bounds: [f64; 4],
 }
 
 impl Candidate {
@@ -191,6 +193,7 @@ mod tests {
             page,
             label: label.into(),
             lines: text.split('\n').map(str::to_owned).collect(),
+            bounds: [0.; 4],
         }
     }
 

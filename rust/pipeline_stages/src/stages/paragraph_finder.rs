@@ -1,5 +1,6 @@
 //! Serial paragraph construction over `babeldoc-ir`.
 use super::code_blocks::{self, CodeLine};
+use super::front_matter;
 use super::inline_math::{combining_accent, starts_new_line};
 use super::lists::{self, ListLine};
 use super::references::{self, Candidate};
@@ -494,7 +495,7 @@ pub fn process_with(
             "The document contains too many CID paragraphs.".into(),
         ));
     }
-    keep_references_as_printed(&mut pf_pages);
+    keep_as_printed(&mut pf_pages);
     Ok(document.into_paragraph_finder(pf_pages))
 }
 
@@ -1220,9 +1221,9 @@ fn split_list_items(
     Ok(())
 }
 
-/// Moves the entries of the reference list out of the paragraphs, so that they stay as printed
-/// and are not sent to the translator.
-fn keep_references_as_printed(pages: &mut [ParagraphFinderIrPage]) {
+/// Moves the entries of the reference list, the names of the authors and their affiliations out
+/// of the paragraphs, so that they stay as printed and are not sent to the translator.
+fn keep_as_printed(pages: &mut [ParagraphFinderIrPage]) {
     let mut candidates = Vec::new();
     for (page, value) in pages.iter().enumerate() {
         for p in value.paragraphs() {
@@ -1239,10 +1240,21 @@ fn keep_references_as_printed(pages: &mut [ParagraphFinderIrPage]) {
                     text_chars(value.characters())
                 })
                 .collect();
-            candidates.push(Candidate { page, label, lines });
+            let bounds = p
+                .bounding_box()
+                .map_or([0.; 4], |b| [b.x, b.y, b.x2, b.y2]);
+            candidates.push(Candidate {
+                page,
+                label,
+                lines,
+                bounds,
+            });
         }
     }
-    let mut marks = references::find(&candidates).into_iter();
+    let mut marks = references::find(&candidates)
+        .into_iter()
+        .zip(front_matter::find(&candidates))
+        .map(|(entry, author)| entry || author);
     for page in pages {
         let mut kept = Vec::new();
         for p in std::mem::take(page.paragraphs_mut()) {

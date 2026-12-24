@@ -1,6 +1,7 @@
 pub mod add_debug_information;
 pub mod cid_char;
 pub mod code_blocks;
+pub mod front_matter;
 pub mod inline_icons;
 pub mod inline_math;
 pub mod invisible_text_filter;
