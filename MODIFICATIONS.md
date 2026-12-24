@@ -20,3 +20,5 @@ Every change to the program is listed here with its date. 对程序的每处修�
 | 2026-12-23 | Added `babeldoc/tools/job.py`, which translates one PDF as a child process and reports progress as lines of JSON. 新增 `babeldoc/tools/job.py`：以子进程翻译一篇 PDF，逐行输出 JSON 进度。 |
 | 2026-12-23 | Wide hats and other accents stay beside their letter, also when the file draws them several glyphs away. 宽尖帽等重音跟着所属字母走，即使文件里两者隔了几个字。 |
 | 2026-12-23 | A translation that lost a formula is requested again, up to three times, and then the paragraph keeps its original text; formulas that the model moved into a style tag are taken out again instead of disappearing. 译文丢了公式时自动重译，最多三次，仍然丢失就保留这一段的原文；被模型挪进样式标签里的公式会取出来，不再消失。 |
+| 2026-12-23 | Reference lists stay as printed and are not sent to the model; their heading and the sections after them are still translated. 参考文献按原样保留，不发给模型；标题和后面的章节照常翻译。 |
+| 2026-12-23 | Numbered and bulleted lists are split into their items; short Chinese paragraphs that do not fit use closer lines before smaller letters. 编号和项目符号列表按条分开；短段落放不下时，先收紧行距，再缩小字号。 |

@@ -1,6 +1,8 @@
 //! Serial paragraph construction over `babeldoc-ir`.
 use super::code_blocks::{self, CodeLine};
 use super::inline_math::{combining_accent, starts_new_line};
+use super::lists::{self, ListLine};
+use super::references::{self, Candidate};
 use super::paragraph_finder_inputs::{DebugIdSource, ParagraphFinderInputs};
 use super::tree_metrics::*;
 use crate::shared::layout_helper::{
@@ -492,6 +494,7 @@ pub fn process_with(
             "The document contains too many CID paragraphs.".into(),
         ));
     }
+    keep_references_as_printed(&mut pf_pages);
     Ok(document.into_paragraph_finder(pf_pages))
 }
 
@@ -684,6 +687,7 @@ fn process_page(
         p.spacing()?;
         p.update(false)?;
     }
+    split_list_items(&mut paras, inputs.debug_ids)?;
 
     let mut widths = vec![];
     for p in &paras {
@@ -1172,6 +1176,97 @@ fn keep_code_as_printed(
         }
     }
     *paras = kept;
+}
+
+/// Gives each item of a list its own paragraph.
+fn split_list_items(
+    paras: &mut Vec<WorkingParagraph>,
+    ids: &mut dyn DebugIdSource,
+) -> Result<(), StageError> {
+    let mut out = Vec::with_capacity(paras.len());
+    for mut p in std::mem::take(paras) {
+        let lines: Vec<ListLine> = p
+            .lines
+            .iter()
+            .map(|line| ListLine {
+                text: text_chars(line.characters()),
+                x: line.bounding_box().x,
+                x2: line.bounding_box().x2,
+            })
+            .collect();
+        let breaks = if p.raw_layout_label == "title" || p.vertical {
+            Vec::new()
+        } else {
+            lists::breaks(&lines)
+        };
+        let mut items = Vec::new();
+        for at in breaks.into_iter().rev() {
+            let mut item = WorkingParagraph {
+                debug_id: id(ids)?,
+                lines: p.lines.split_off(at),
+                direct_chars: Vec::new(),
+                ..p.clone()
+            };
+            item.update(false)?;
+            items.push(item);
+        }
+        if !items.is_empty() {
+            p.update(false)?;
+        }
+        out.push(p);
+        out.extend(items.into_iter().rev());
+    }
+    *paras = out;
+    Ok(())
+}
+
+/// Moves the entries of the reference list out of the paragraphs, so that they stay as printed
+/// and are not sent to the translator.
+fn keep_references_as_printed(pages: &mut [ParagraphFinderIrPage]) {
+    let mut candidates = Vec::new();
+    for (page, value) in pages.iter().enumerate() {
+        for p in value.paragraphs() {
+            let label = match p.origin() {
+                ParagraphOrigin::DocumentText {
+                    raw_layout_label, ..
+                } => raw_layout_label.clone(),
+                ParagraphOrigin::ContentFilterHint { .. } => String::new(),
+            };
+            let lines = p
+                .content()
+                .iter()
+                .map(|ParagraphFinderParagraphContent::Line { value }| {
+                    text_chars(value.characters())
+                })
+                .collect();
+            candidates.push(Candidate { page, label, lines });
+        }
+    }
+    let mut marks = references::find(&candidates).into_iter();
+    for page in pages {
+        let mut kept = Vec::new();
+        for p in std::mem::take(page.paragraphs_mut()) {
+            if !marks.next().unwrap_or(false) {
+                kept.push(p);
+                continue;
+            }
+            for ParagraphFinderParagraphContent::Line { value } in p.content() {
+                page.ungrouped_characters_mut().extend(
+                    value
+                        .characters()
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                c.payload(),
+                                ParagraphFinderCharacterPayload::SourceGlyph { .. }
+                            )
+                        })
+                        .cloned(),
+                );
+            }
+        }
+        *page.paragraphs_mut() = kept;
+    }
 }
 
 fn fix_overlap(
