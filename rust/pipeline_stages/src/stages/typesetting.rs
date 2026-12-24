@@ -1091,9 +1091,17 @@ pub(crate) fn font_flag(value: Option<bool>) -> bool {
     value.unwrap_or(false)
 }
 
+/// The parser gives a Type3 font, as in most matplotlib charts, the size of its whole box: 1.6
+/// times the real size for DejaVu Sans. A translation at that size is too large for the chart
+/// and gets cut off at its edge. Bitmap fonts can have any scale; their size stays.
+fn type3_excess(em_height: Option<f64>) -> f64 {
+    em_height.filter(|em| (1.0..=2.5).contains(em)).unwrap_or(1.)
+}
+
 #[derive(Default)]
 struct FontTable {
-    fonts: HashMap<(Option<u32>, String), SourceFontStyle>,
+    // The style of each font, and by how much its source size exceeds the real one.
+    fonts: HashMap<(Option<u32>, String), (SourceFontStyle, f64)>,
     xobjects: HashSet<u32>,
 }
 
@@ -1130,11 +1138,14 @@ impl Typesetting {
     }
 
     fn font_map(&self, page: &TypesettingIrPage, pool: &FontPool) -> FontTable {
-        let read = |f: &babeldoc_ir::FontResource| SourceFontStyle {
-            bold: font_flag(f.style_flags.bold),
-            italic: font_flag(f.style_flags.italic),
-            monospaced: font_flag(f.style_flags.monospace),
-            serif: font_flag(f.style_flags.serif),
+        let read = |f: &babeldoc_ir::FontResource| {
+            let style = SourceFontStyle {
+                bold: font_flag(f.style_flags.bold),
+                italic: font_flag(f.style_flags.italic),
+                monospaced: font_flag(f.style_flags.monospace),
+                serif: font_flag(f.style_flags.serif),
+            };
+            (style, type3_excess(f.type3_em_height))
         };
         let mut out = FontTable::default();
         let mut fonts = Vec::new();
@@ -1182,9 +1193,10 @@ impl Typesetting {
             .is_none_or(|id| !fonts.xobjects.contains(&id))
             .then(|| self.mapper.font_by_id(&font_key))
             .flatten();
-        let sf = if let Some(face) = asset {
+        let (sf, excess) = if let Some(face) = asset {
             let t = face.traits();
-            self.font_source_styles
+            let style = self
+                .font_source_styles
                 .get(&font_key)
                 .or_else(|| self.font_source_styles.get(face.id()))
                 .copied()
@@ -1196,7 +1208,8 @@ impl Typesetting {
                         monospaced: t.monospaced,
                         serif: lower_id.contains("serif") && !lower_id.contains("sans"),
                     }
-                })
+                });
+            (style, 1.)
         } else {
             *fonts
                 .fonts
@@ -1206,7 +1219,7 @@ impl Typesetting {
                 ))
                 .ok_or_else(|| StageError::failed(format!("font id {font_key:?} not found")))?
         };
-        let size = style.font_size.unwrap_or_default();
+        let size = style.font_size.unwrap_or_default() / excess;
         if size == 0. {
             return Err(StageError::failed(
                 "Font size must be provided when unicode is provided",
@@ -2457,6 +2470,14 @@ mod tests {
             y: 0.,
             x2,
             y2: 10.,
+        }
+    }
+
+    #[test]
+    fn undoes_the_box_height_of_type3_fonts() {
+        assert_eq!(type3_excess(Some(1.589)), 1.589);
+        for em in [None, Some(0.02), Some(12.), Some(f64::NAN)] {
+            assert_eq!(type3_excess(em), 1.);
         }
     }
 
